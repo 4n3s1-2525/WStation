@@ -1,13 +1,13 @@
 # Weather Station ESP32 OLIMEX POE ISO IND 🌦️
 
-[![Firmware](https://img.shields.io/badge/Firmware-v0.4.1%20Safe%20Edition-blue.svg)](https://github.com/4n3s1-2525/WStation/releases)
+[![Firmware](https://img.shields.io/badge/Firmware-v0.5.0%20Safe%20Edition-blue.svg)](https://github.com/4n3s1-2525/WStation/releases)
 [![Hardware](https://img.shields.io/badge/Board-OLIMEX%20ESP32--PoE--ISO-green.svg)](https://www.olimex.com/Products/IoT/ESP32/ESP32-POE-ISO/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 Stazione meteorologica IoT professionale basata su **OLIMEX ESP32-POE-ISO** progettata per installazioni esterne/su tetto con:
 - 🌡️ Lettura filtrata di **temperatura**, **umidità relativa**, **punto di rugiada**, **pressione atmosferica (QNH)** e **precipitazioni** (sessione + cumulato giornaliero)
 - ⚡ Alimentazione **Power over Ethernet (PoE)** isolata galvanicamente e connettività di rete ridondata
-- 🛡️ Architettura firmware **Safe Edition (v0.4.1)** con filtraggio multi-stadio anti-disturbo sul pluviometro, persistenza NVS e watchdog indipendente anti-blocco
+- 🛡️ Architettura firmware **Safe Edition (v0.5.0)** con filtraggio multi-stadio anti-disturbo sul pluviometro, persistenza NVS e watchdog indipendente anti-blocco
 
 ---
 
@@ -109,17 +109,75 @@ Pubblicato in formato JSON ad ogni ciclo di lettura:
 ```
 
 ### Topic Diagnostica (`mqtt_topic_error`)
-Pubblicato in formato JSON per il monitoraggio dello stato hardware e di rete:
+Dalla **v0.5.0** la stazione pubblica (retained) un report completo di tutti i sottosistemi a bordo.
+Le sei chiavi storiche (`shtstatus`, `bmpstatus`, `rtcstatus`, `ethstatus`, `wifistatus`, `blynkstatus`) sono mantenute per compatibilità.
+
 ```json
 {
+  "status": "Avviso",
+  "errors": 0,
+  "warnings": 1,
+  "errorlist": "",
+  "warninglist": "PWS",
   "shtstatus": "Ok",
   "bmpstatus": "Ok",
   "rtcstatus": "Ok",
   "ethstatus": "Ok",
-  "wifistatus": "Errore",
-  "blynkstatus": "Ok"
+  "wifistatus": "Standby",
+  "blynkstatus": "Ok",
+  "rtcbattery": "Ok",
+  "ntpstatus": "Ok",
+  "pwsstatus": "Errore",
+  "rainstatus": "Ok",
+  "reportstatus": "Ok",
+  "shtsamples": 5,
+  "bmpsamples": 5,
+  "rtctemp": 21.5,
+  "rainspikes": 0,
+  "netif": "ETH",
+  "ip": "192.168.1.50",
+  "ethspeed": 100,
+  "ntpsync": "2026-12-08",
+  "pwscode": 500,
+  "missedreports": 0,
+  "fw": "0.5.0",
+  "resetreason": "Accensione",
+  "wakecause": "Timer",
+  "safetyresets": 0,
+  "cycles": 1234,
+  "awakems": 8421,
+  "freeheap": 215000,
+  "interval": 10,
+  "time": "2026-12-08 15:10:00",
+  "ts": 1796742600
 }
 ```
+
+**Valori di stato:** `Ok`, `Avviso`, `Errore`, `Standby` (risorsa di riserva non necessaria), `Off` (funzione non configurata), `N/D` (non determinabile).
+`status` è `Errore` se almeno un modulo è in errore, `Avviso` se almeno uno è in avviso, altrimenti `Ok`.
+
+| Chiave | Significato |
+| :--- | :--- |
+| `shtstatus` / `bmpstatus` | Sensori SHT35 e BMP280; `shtsamples` / `bmpsamples` = campioni validi usati per la mediana (max 5) |
+| `rtcstatus` | DS3231 presente e con orario valido |
+| `rtcbattery` | `Avviso` se il DS3231 ha perso l'orario durante l'ultima mancanza di alimentazione (batteria tampone da sostituire) |
+| `rtctemp` | Temperatura interna del DS3231 (temperatura scheda/contenitore, °C) |
+| `ethstatus` | `Ok` se la LAN è attiva, `Avviso` se la stazione sta usando il fallback WiFi, `Errore` se nessuna rete |
+| `wifistatus` | `Ok` attivo, `Standby` non necessario (ETH ok), `Errore` fallback fallito, `Off` SSID non configurato |
+| `netif`, `ip`, `ethspeed`, `wifirssi` | Interfaccia attiva, indirizzo IP, velocità link Ethernet (Mbps), segnale WiFi (dBm) |
+| `ntpstatus`, `ntpsync` | Esito sincronizzazione NTP→RTC e data dell'ultima sincronizzazione riuscita |
+| `blynkstatus` | Connessione Blynk (necessaria anche per OTA Blynk.Air) |
+| `pwsstatus`, `pwscode` | Invio a PWSWeather e ultimo codice HTTP (negativo = errore di connessione) |
+| `rainstatus`, `rainspikes` | `Avviso` se il contatto reed risulta bloccato chiuso; impulsi spuri filtrati dall'avvio |
+| `reportstatus`, `missedreports` | Cicli consecutivi precedenti in cui il report non è stato consegnato (rete/broker assenti) |
+| `resetreason` | Causa dell'ultimo riavvio: `Accensione`, `Software` (es. OTA), `Timeout` (supervisore anti-blocco), `Watchdog`, `Crash`, `Brownout`, ... |
+| `wakecause`, `cycles`, `safetyresets` | Causa del risveglio (`Timer`/`Pioggia`/`Avvio`), cicli di lettura e riavvii anti-blocco dall'accensione |
+| `awakems`, `freeheap`, `interval` | Durata della veglia (ms), heap libero (byte), intervallo di lettura (min) |
+| `time`, `ts` | Ora locale del report e timestamp UNIX UTC (assenti se l'orario non è affidabile) |
+
+### Home Assistant
+La configurazione MQTT completa (sensori, sensori binari di problema e raggruppamento in un unico dispositivo) è in
+[`homeassistant/wstation_status.yaml`](homeassistant/wstation_status.yaml).
 
 ### Virtual Pin Blynk
 - **`V0`**: Temperatura esterna (°C)
