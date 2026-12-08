@@ -1,0 +1,392 @@
+# =============================================================================
+# WStation - Report diagnostico esteso (firmware stazione >= 0.5.0)
+# Topic: wstation/error  (mqtt_topic_error in config.h)
+#
+# Come usarlo: incolla queste voci sotto la sezione "sensor:" e "binary_sensor:"
+# della tua configurazione MQTT (configuration.yaml -> mqtt:), al posto delle
+# quattro voci "Errori stazione" esistenti. Gli unique_id dei 4 sensori storici
+# sono invariati, quindi lo storico in Home Assistant viene mantenuto.
+#
+# Tutte le entita' vengono raggruppate in un unico dispositivo "WStation".
+# Nota: l'ancora YAML (&wstation_device / *wstation_device) funziona solo se le
+# voci restano nello stesso file. Se le dividi con !include, ripeti il blocco
+# "device:" per intero in ogni file.
+# =============================================================================
+mqtt:
+  sensor:
+    # ---------------------------------------------------------------------------
+    # Stato complessivo (tutti i campi del report disponibili come attributi)
+    # ---------------------------------------------------------------------------
+    - name: "WStation Stato"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.status | default('N/D') }}"
+      json_attributes_topic: "wstation/error"
+      expire_after: 3600
+      icon: mdi:weather-cloudy-alert
+      unique_id: mqtt_wstation_status
+      device: &wstation_device
+        identifiers: ["wstation"]
+        name: "WStation"
+        manufacturer: "Anesi Christian"
+        model: "ESP32-PoE-ISO Weather Station"
+
+    - name: "WStation Errori"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.errors | default(none) }}"
+      state_class: measurement
+      expire_after: 3600
+      icon: mdi:alert-circle
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_errors
+      device: *wstation_device
+
+    - name: "WStation Avvisi"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.warnings | default(none) }}"
+      state_class: measurement
+      expire_after: 3600
+      icon: mdi:alert
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_warnings
+      device: *wstation_device
+
+    - name: "WStation Elenco errori"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.errorlist | default('') or 'Nessuno' }}"
+      expire_after: 3600
+      icon: mdi:format-list-bulleted
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_errorlist
+      device: *wstation_device
+
+    - name: "WStation Elenco avvisi"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.warninglist | default('') or 'Nessuno' }}"
+      expire_after: 3600
+      icon: mdi:format-list-bulleted
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_warninglist
+      device: *wstation_device
+
+    # ---------------------------------------------------------------------------
+    # Stato dei sottosistemi (valori: Ok / Avviso / Errore / Standby / Off / N/D)
+    # I primi quattro mantengono gli unique_id originali.
+    # ---------------------------------------------------------------------------
+    - name: "SHT Status"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.shtstatus | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:thermometer-water
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_shtstatus
+      device: *wstation_device
+
+    - name: "BMP Status"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.bmpstatus | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:gauge
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_bmpstatus
+      device: *wstation_device
+
+    - name: "RTC Status"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.rtcstatus | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:clock-outline
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_rtcstatus
+      device: *wstation_device
+
+    - name: "BLYNK Status"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.blynkstatus | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:cloud-outline
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_blynkstatus
+      device: *wstation_device
+
+    - name: "RTC Batteria"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.rtcbattery | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:battery-clock
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_rtcbattery
+      device: *wstation_device
+
+    - name: "ETH Status"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.ethstatus | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:ethernet
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_ethstatus
+      device: *wstation_device
+
+    - name: "WiFi Status"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.wifistatus | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:wifi
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_wifistatus
+      device: *wstation_device
+
+    - name: "NTP Status"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.ntpstatus | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:clock-check-outline
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_ntpstatus
+      device: *wstation_device
+
+    - name: "PWS Status"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.pwsstatus | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:upload-network
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_pwsstatus
+      device: *wstation_device
+
+    - name: "Pluviometro Status"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.rainstatus | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:weather-pouring
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_rainstatus
+      device: *wstation_device
+
+    - name: "Report Status"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.reportstatus | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:message-check-outline
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_reportstatus
+      device: *wstation_device
+
+    # ---------------------------------------------------------------------------
+    # Dettagli numerici
+    # ---------------------------------------------------------------------------
+    - name: "WStation Temperatura scheda"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.rtctemp | default(none) }}"
+      unit_of_measurement: "°C"
+      device_class: temperature
+      state_class: measurement
+      expire_after: 3600
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_rtctemp
+      device: *wstation_device
+
+    - name: "WStation Segnale WiFi"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.wifirssi | default(none) }}"
+      unit_of_measurement: "dBm"
+      device_class: signal_strength
+      state_class: measurement
+      expire_after: 3600
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_wifirssi
+      device: *wstation_device
+
+    - name: "WStation Velocita' Ethernet"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.ethspeed | default(none) }}"
+      unit_of_measurement: "Mbit/s"
+      device_class: data_rate
+      expire_after: 3600
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_ethspeed
+      device: *wstation_device
+
+    - name: "WStation Campioni SHT"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.shtsamples | default(none) }}"
+      state_class: measurement
+      expire_after: 3600
+      icon: mdi:counter
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_shtsamples
+      device: *wstation_device
+
+    - name: "WStation Campioni BMP"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.bmpsamples | default(none) }}"
+      state_class: measurement
+      expire_after: 3600
+      icon: mdi:counter
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_bmpsamples
+      device: *wstation_device
+
+    - name: "WStation Disturbi pluviometro"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.rainspikes | default(none) }}"
+      state_class: total_increasing
+      expire_after: 3600
+      icon: mdi:flash-alert
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_rainspikes
+      device: *wstation_device
+
+    - name: "WStation Report persi"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.missedreports | default(none) }}"
+      state_class: measurement
+      expire_after: 3600
+      icon: mdi:message-alert-outline
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_missedreports
+      device: *wstation_device
+
+    - name: "WStation Riavvii anti-blocco"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.safetyresets | default(none) }}"
+      state_class: total_increasing
+      expire_after: 3600
+      icon: mdi:restart-alert
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_safetyresets
+      device: *wstation_device
+
+    - name: "WStation Cicli di lettura"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.cycles | default(none) }}"
+      state_class: total_increasing
+      expire_after: 3600
+      icon: mdi:counter
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_cycles
+      device: *wstation_device
+
+    - name: "WStation Durata veglia"
+      state_topic: "wstation/error"
+      value_template: "{{ ((value_json.awakems | float(0)) / 1000) | round(1) if value_json.awakems is defined else none }}"
+      unit_of_measurement: "s"
+      device_class: duration
+      state_class: measurement
+      expire_after: 3600
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_awaketime
+      device: *wstation_device
+
+    - name: "WStation Memoria libera"
+      state_topic: "wstation/error"
+      value_template: "{{ ((value_json.freeheap | float(0)) / 1024) | round(1) if value_json.freeheap is defined else none }}"
+      unit_of_measurement: "kB"
+      state_class: measurement
+      expire_after: 3600
+      icon: mdi:memory
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_freeheap
+      device: *wstation_device
+
+    - name: "WStation Codice HTTP PWS"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.pwscode | default(none) }}"
+      expire_after: 3600
+      icon: mdi:web
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_pwscode
+      device: *wstation_device
+
+    # ---------------------------------------------------------------------------
+    # Informazioni testuali
+    # ---------------------------------------------------------------------------
+    - name: "WStation Interfaccia di rete"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.netif | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:lan
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_netif
+      device: *wstation_device
+
+    - name: "WStation Indirizzo IP"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.ip | default('') or 'N/D' }}"
+      expire_after: 3600
+      icon: mdi:ip-network
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_ip
+      device: *wstation_device
+
+    - name: "WStation Firmware"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.fw | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:chip
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_fw
+      device: *wstation_device
+
+    - name: "WStation Ultimo riavvio"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.resetreason | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:restart
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_resetreason
+      device: *wstation_device
+
+    - name: "WStation Causa risveglio"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.wakecause | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:sleep-off
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_wakecause
+      device: *wstation_device
+
+    - name: "WStation Ultima sincronizzazione NTP"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.ntpsync | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:calendar-clock
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_ntpsync
+      device: *wstation_device
+
+    - name: "WStation Ultimo report"
+      state_topic: "wstation/error"
+      value_template: "{{ (value_json.ts | int(0)) | timestamp_custom('%Y-%m-%dT%H:%M:%S+00:00', false) if value_json.ts is defined else none }}"
+      device_class: timestamp
+      expire_after: 3600
+      icon: mdi:clock-check
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_lastreport
+      device: *wstation_device
+
+  binary_sensor:
+    # ON = problema presente (utile per automazioni e notifiche)
+    - name: "WStation Problema"
+      state_topic: "wstation/error"
+      value_template: "{{ 'ON' if (value_json.errors | default(0) | int(0)) > 0 else 'OFF' }}"
+      device_class: problem
+      expire_after: 3600
+      unique_id: mqtt_wstation_problem
+      device: *wstation_device
+
+    - name: "WStation Avviso"
+      state_topic: "wstation/error"
+      value_template: "{{ 'ON' if (value_json.warnings | default(0) | int(0)) > 0 else 'OFF' }}"
+      device_class: problem
+      expire_after: 3600
+      unique_id: mqtt_wstation_warning
+      device: *wstation_device
+
+    - name: "WStation Batteria RTC scarica"
+      state_topic: "wstation/error"
+      value_template: "{{ 'ON' if value_json.rtcbattery | default('') == 'Avviso' else 'OFF' }}"
+      device_class: battery
+      expire_after: 3600
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_rtcbattery_low
+      device: *wstation_device

@@ -1,8 +1,17 @@
 /*
   Stazione Meteo ESP32 con Ethernet/WiFi (Olimex ESP32-PoE-ISO)
   Autore originale: Anesi Christian
-  Versione 0.4.1 (Safe Edition) - Stabilita' garantita, zero codice custom boot/IRAM,
-                                  persistenza NVS anti-usura e filtro pluviometro
+  Versione 0.5.0 (Safe Edition) - Stabilita' garantita, zero codice custom boot/IRAM,
+                                  persistenza NVS anti-usura, filtro pluviometro e
+                                  report diagnostico esteso di tutti i sottosistemi
+
+  Novita' v0.5.0:
+  - Report di stato MQTT esteso (topic mqtt_topic_error): stato complessivo, elenco errori/avvisi,
+    sensori (con campioni validi), RTC (batteria tampone e temperatura interna), rete ETH/WiFi
+    (interfaccia attiva, IP, velocita' link, RSSI), NTP, Blynk, PWSWeather, pluviometro,
+    report persi, causa di reset/risveglio, timeout watchdog, memoria libera e durata veglia.
+    Le chiavi storiche (shtstatus, bmpstatus, rtcstatus, ethstatus, wifistatus, blynkstatus)
+    restano invariate per compatibilita' con Home Assistant e con il display.
 
   Caratteristiche di sicurezza e affidabilita' (Safe Edition):
   - ZERO Wake Stub in RTC IRAM e ZERO accessi diretti ai registri hardware SoC:
@@ -24,7 +33,7 @@
 
 #include "config.h"         // File di configurazione credenziali e costanti
 #define BLYNK_PRINT Serial  // Abilita debug Blynk su Serial
-#define BLYNK_FIRMWARE_VERSION "0.4.1"
+#define BLYNK_FIRMWARE_VERSION "0.5.0"
 
 // Fallback di retrocompatibilita' se si mantiene il vecchio config.h della v0.3.0
 #ifndef RAIN_DEBOUNCE_MS
@@ -71,6 +80,7 @@
 #include <sys/time.h>
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
 
 // Configurazione hardware Ethernet (specifica per OLIMEX POE ISO - invariata)
 #ifndef ETH_PHY_TYPE
@@ -91,6 +101,9 @@ static constexpr uint64_t US_TO_S_FACTOR = 1000000ULL;
 static constexpr uint32_t RTC_STATE_MAGIC = 0x57533431UL;  // "WS41"
 static constexpr float GRAD_TERMICO = 0.0065f;
 static constexpr int SENSOR_MEDIAN_SAMPLES = 5;
+static constexpr uint16_t MQTT_BUFFER_SIZE = 1536;     // Report diagnostico esteso (~900 byte)
+static constexpr size_t STATUS_PAYLOAD_SIZE = 1280;
+static constexpr uint8_t RESET_REASON_SAFETY_TIMEOUT = 0xFE; // Codice interno: riavvio da supervisore anti-blocco
 
 // Stati globali periferiche e rete
 static volatile bool eth_connected = false;
@@ -99,6 +112,24 @@ static bool rtc_connected = false;
 static bool sht_error = false;
 static bool bmp_error = false;
 static bool blynk_error = true;
+
+// Valori di stato pubblicati nel report diagnostico (vocabolario condiviso con display e Home Assistant)
+static const char* const ST_OK      = "Ok";
+static const char* const ST_ERROR   = "Errore";
+static const char* const ST_WARNING = "Avviso";
+static const char* const ST_STANDBY = "Standby";
+static const char* const ST_OFF     = "Off";
+static const char* const ST_NA      = "N/D";
+
+// Esito delle operazioni del ciclo corrente (usato solo per il report diagnostico)
+enum NtpResult : uint8_t { NTP_NOT_ATTEMPTED = 0, NTP_SYNC_OK, NTP_SYNC_FAILED };
+static NtpResult ntpResult = NTP_NOT_ATTEMPTED;
+static bool wifiAttempted = false;     // true se il fallback WiFi e' stato tentato in questo ciclo
+static bool pwsAttempted = false;      // true se l'invio a PWSWeather e' stato tentato
+static bool pwsOk = false;             // esito ultimo invio PWSWeather
+static int pwsLastHttpCode = 0;        // ultimo codice HTTP (o errore HTTPClient negativo)
+static int shtValidSamples = 0;        // campioni validi usati per la mediana SHT35
+static int bmpValidSamples = 0;        // campioni validi usati per la mediana BMP280
 
 // Oggetti hardware e servizi
 ArtronShop_SHT3x sht3x(0x44, &Wire);  // Sensore SHT35 (indirizzo I2C 0x44)
@@ -127,6 +158,13 @@ RTC_DATA_ATTR uint64_t lastTipRtcMs = 0;     // Timestamp monotono ultimo scatto
 RTC_DATA_ATTR uint64_t nextScheduledReadMs = 0;
 RTC_DATA_ATTR uint8_t rtcArmedExt0Level = 1; // 1 = normale (attende HIGH), 0 = sblocco reed
 RTC_DATA_ATTR uint32_t rtcRejectedSpikes = 0;
+// Contatori diagnostici (azzerati solo alla perdita della RAM RTC, es. distacco alimentazione)
+RTC_DATA_ATTR uint32_t rtcCycleCount = 0;      // Cicli di lettura completi dall'accensione
+RTC_DATA_ATTR uint32_t rtcMissedReports = 0;   // Cicli consecutivi senza report MQTT pubblicato
+RTC_DATA_ATTR uint32_t rtcSafetyResets = 0;    // Riavvii forzati dal supervisore anti-blocco
+RTC_DATA_ATTR uint8_t rtcLastResetReason = 0;  // esp_reset_reason_t dell'ultimo avvio non da deep sleep
+RTC_DATA_ATTR bool rtcSafetyResetPending = false; // true tra il timeout del supervisore e il successivo avvio
+RTC_DATA_ATTR bool rtcBatteryWarning = false;  // DS3231 ha perso l'orario (batteria tampone scarica)
 
 // Variabili volatile per acquisizione scatti pluviometro a MCU sveglio
 static volatile uint32_t isrPulseStartUs = 0;
@@ -166,14 +204,18 @@ int lastSundayOfMonth(int year, int month);
 bool isItalianDST(int year, int month, int day, int utcHour);
 DateTime utcEpochToItalianDateTime(time_t utcEpoch);
 time_t italianDateTimeToUtcEpoch(const DateTime& localDt);
-void updateRTC();
+bool updateRTC();
 void updateLocalTime();
 float getDewPointC(float tempC, float hum);
 float getDewPointF(float tempC, float hum);
 void checkForOTA();
 void sendDataViaHTTP(float sessionRainMm, float dailyRainMm);
 bool connectToMQTT();
-void publishAllViaMQTT(float sessionRainMm, float dailyRainMm);
+const char* resetReasonToStr(uint8_t reason);
+const char* wakeCauseToStr(esp_sleep_wakeup_cause_t c);
+void formatDayKey(int dayKey, char* out, size_t len);
+bool publishStatusReport();
+bool publishAllViaMQTT(float sessionRainMm, float dailyRainMm);
 void enterDeepSleep(bool justCompletedFullRead);
 void timeStamp();
 void reboot();
@@ -183,6 +225,8 @@ void reboot();
 ==============================================================================*/
 // Eseguito dal task esp_timer se qualunque operazione blocca il sistema oltre il limite
 void onSafetyTimeout() {
+  rtcSafetyResets++;
+  rtcSafetyResetPending = true;
   ESP.restart();
 }
 
@@ -371,6 +415,7 @@ float computeMedian(float* arr, int n) {
 }
 
 bool readSHT35Filtered() {
+  shtValidSamples = 0;
   if (sht_error) {
     sht_error = !sht3x.begin();
     if (sht_error) return false;
@@ -408,14 +453,17 @@ bool readSHT35Filtered() {
           t >= -40.0f && t <= 65.0f && h >= 0.5f && h <= 100.0f) {
         temperature = t;
         humidity = h;
+        shtValidSamples = 1;
         sht_error = false;
         return true;
       }
     }
+    shtValidSamples = validCount;
     sht_error = true;
     return false;
   }
 
+  shtValidSamples = validCount;
   temperature = computeMedian(tempSamples, validCount);
   humidity = computeMedian(humSamples, validCount);
   sht_error = false;
@@ -423,6 +471,7 @@ bool readSHT35Filtered() {
 }
 
 bool readBMP280Filtered() {
+  bmpValidSamples = 0;
   if (bmp_error) {
     bmp_error = !bmp.begin(0x76);
     if (bmp_error) return false;
@@ -463,6 +512,7 @@ bool readBMP280Filtered() {
         float seaLevelP = rawP * powf(1.0f - ((GRAD_TERMICO * (float)ALTITUDINE) / denom), -5.257f);
         if (isfinite(seaLevelP) && seaLevelP >= 870.0f && seaLevelP <= 1085.0f) {
           pressure = seaLevelP;
+          bmpValidSamples = 1;
           bmp_error = false;
           return true;
         }
@@ -472,6 +522,7 @@ bool readBMP280Filtered() {
     return false;
   }
 
+  bmpValidSamples = validCount;
   pressure = computeMedian(pressSamples, validCount);
   bmp_error = false;
   return true;
@@ -526,6 +577,7 @@ void connectToInternet() {
   // 2) Fallback automatico a WiFi se Ethernet non disponibile
   if (!eth_connected && isNonEmptyStr(WIFI_SSID)) {
     Serial.print("[NET] Fallback a WiFi");
+    wifiAttempted = true;
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
 
@@ -606,18 +658,18 @@ time_t italianDateTimeToUtcEpoch(const DateTime& localDt) {
   return (time_t)localDt.unixtime() - (dst ? 7200 : 3600);
 }
 
-void updateRTC() {
-  if (!(eth_connected || wifi_connected)) return;
+bool updateRTC() {
+  if (!(eth_connected || wifi_connected)) return false;
 
   if (!timeClient.forceUpdate()) {
     Serial.println("[NTP] Aggiornamento orario fallito");
-    return;
+    return false;
   }
 
   time_t utcEpoch = (time_t)timeClient.getEpochTime();
   if (utcEpoch < 1735689600L) {  // Controllo validita' (>= 2025-01-01 UTC)
     Serial.println("[NTP] Epoch ricevuto non valido");
-    return;
+    return false;
   }
 
   DateTime localDt = utcEpochToItalianDateTime(utcEpoch);
@@ -630,6 +682,7 @@ void updateRTC() {
     LastNtpSyncDayKey = getDayKey(localDt);
   }
   now = localDt;
+  return true;
 }
 
 void updateLocalTime() {
@@ -706,12 +759,19 @@ void sendDataViaHTTP(float sessionRainMm, float dailyRainMm) {
   if (!isNonEmptyStr(serverUrl)) {
     return;
   }
+  pwsAttempted = true;
+  pwsOk = false;
 
-  DateTime utcNow = isDateTimeValid(now) ? DateTime((uint32_t)italianDateTimeToUtcEpoch(now)) : now;
+  // Se l'orario non e' affidabile si lascia che sia il server ad applicare il proprio timestamp
   char dateBuf[40];
-  snprintf(dateBuf, sizeof(dateBuf), "&dateutc=%04d-%02d-%02d+%02d:%02d:%02d",
-           utcNow.year(), utcNow.month(), utcNow.day(),
-           utcNow.hour(), utcNow.minute(), utcNow.second());
+  if (isDateTimeValid(now)) {
+    DateTime utcNow((uint32_t)italianDateTimeToUtcEpoch(now));
+    snprintf(dateBuf, sizeof(dateBuf), "&dateutc=%04d-%02d-%02d+%02d:%02d:%02d",
+             utcNow.year(), utcNow.month(), utcNow.day(),
+             utcNow.hour(), utcNow.minute(), utcNow.second());
+  } else {
+    snprintf(dateBuf, sizeof(dateBuf), "&dateutc=now");
+  }
 
   String url = String(serverUrl) + String(dateBuf);
   if (!sht_error) url += "&tempf=" + String(temperature * 9.0f / 5.0f + 32.0f, 1);
@@ -730,13 +790,17 @@ void sendDataViaHTTP(float sessionRainMm, float dailyRainMm) {
     if (http.begin(url)) {
       int httpCode = http.GET();
       http.end();
+      pwsLastHttpCode = httpCode;
 
       if (httpCode == HTTP_CODE_OK) {
+        pwsOk = true;
         Serial.println("[HTTP] Dati inviati correttamente");
         return;
       }
       Serial.printf("[HTTP] Tentativo %d/3 fallito: %s\n",
                     retry + 1, http.errorToString(httpCode).c_str());
+    } else {
+      Serial.printf("[HTTP] Tentativo %d/3: URL non valido o client non inizializzato\n", retry + 1);
     }
     safeDelay(800);
   }
@@ -748,7 +812,7 @@ bool connectToMQTT() {
   }
 
   mqttClient.setServer(mqtt_server, mqtt_port);
-  mqttClient.setBufferSize(384);
+  mqttClient.setBufferSize(MQTT_BUFFER_SIZE);
   mqttClient.setSocketTimeout(5);
 
   if (mqttClient.connected()) return true;
@@ -772,8 +836,215 @@ bool connectToMQTT() {
   return false;
 }
 
-void publishAllViaMQTT(float sessionRainMm, float dailyRainMm) {
-  if (!connectToMQTT()) return;
+const char* resetReasonToStr(uint8_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON:   return "Accensione";
+    case ESP_RST_EXT:       return "Esterno";
+    case ESP_RST_SW:        return "Software";
+    case ESP_RST_PANIC:     return "Crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:       return "Watchdog";
+    case ESP_RST_DEEPSLEEP: return "DeepSleep";
+    case ESP_RST_BROWNOUT:  return "Brownout";
+    case ESP_RST_SDIO:      return "SDIO";
+    case RESET_REASON_SAFETY_TIMEOUT: return "Timeout";
+    default:                return "Sconosciuto";
+  }
+}
+
+const char* wakeCauseToStr(esp_sleep_wakeup_cause_t c) {
+  switch (c) {
+    case ESP_SLEEP_WAKEUP_TIMER: return "Timer";
+    case ESP_SLEEP_WAKEUP_EXT0:  return "Pioggia";
+    default:                     return "Avvio";
+  }
+}
+
+void formatDayKey(int dayKey, char* out, size_t len) {
+  if (dayKey < 20000101 || dayKey > 20991231) {
+    snprintf(out, len, "%s", ST_NA);
+    return;
+  }
+  snprintf(out, len, "%04d-%02d-%02d", dayKey / 10000, (dayKey / 100) % 100, dayKey % 100);
+}
+
+// Aggiunge il nome di un modulo all'elenco errori/avvisi in base al suo stato
+static void classifyModule(const char* name, const char* status,
+                           char* errList, size_t errLen, int& errCount,
+                           char* warnList, size_t warnLen, int& warnCount) {
+  char* list = nullptr;
+  size_t len = 0;
+  if (status == ST_ERROR) {
+    list = errList; len = errLen; errCount++;
+  } else if (status == ST_WARNING) {
+    list = warnList; len = warnLen; warnCount++;
+  } else {
+    return;
+  }
+  size_t used = strlen(list);
+  if (used + strlen(name) + 2 >= len) return;
+  if (used > 0) strncat(list, ",", len - used - 1);
+  strncat(list, name, len - strlen(list) - 1);
+}
+
+// Report diagnostico completo di tutti i sottosistemi della stazione (topic mqtt_topic_error)
+bool publishStatusReport() {
+  if (!isNonEmptyStr(mqtt_topic_error)) return true;
+
+  // ---- Determinazione stato di ogni sottosistema ----
+  const char* shtSt = sht_error ? ST_ERROR : ST_OK;
+  const char* bmpSt = bmp_error ? ST_ERROR : ST_OK;
+
+  bool rtcTimeOk = false;
+  float rtcTempC = NAN;
+  if (rtc_connected) {
+    rtcTimeOk = isDateTimeValid(rtc.now());
+    rtcTempC = rtc.getTemperature();
+  }
+  const char* rtcSt = (rtc_connected && rtcTimeOk) ? ST_OK : ST_ERROR;
+  const char* rtcBattSt = !rtc_connected ? ST_NA : (rtcBatteryWarning ? ST_WARNING : ST_OK);
+
+  // Ethernet e' il collegamento primario: se si e' in fallback WiFi e' un avviso, non un guasto
+  const char* ethSt = eth_connected ? ST_OK : (wifi_connected ? ST_WARNING : ST_ERROR);
+  const char* wifiSt = wifi_connected            ? ST_OK
+                       : !isNonEmptyStr(WIFI_SSID) ? ST_OFF
+                       : wifiAttempted             ? ST_ERROR
+                                                   : ST_STANDBY;
+
+  int todayKey = isDateTimeValid(now) ? getDayKey(now) : 0;
+  const char* ntpSt = ST_OK;
+  if (ntpResult == NTP_SYNC_FAILED) {
+    // Un NTP irraggiungibile e' grave solo se manca anche un orario RTC affidabile
+    ntpSt = (rtc_connected && rtcTimeOk) ? ST_WARNING : ST_ERROR;
+  } else if (ntpResult == NTP_NOT_ATTEMPTED && todayKey != 0 && LastNtpSyncDayKey != todayKey) {
+    ntpSt = ST_WARNING;
+  }
+
+  const char* blynkSt = !isNonEmptyStr(BLYNK_AUTH_TOKEN) ? ST_OFF : (blynk_error ? ST_ERROR : ST_OK);
+  const char* pwsSt = !isNonEmptyStr(serverUrl) ? ST_OFF
+                      : !pwsAttempted           ? ST_STANDBY
+                      : (pwsOk ? ST_OK : ST_ERROR);
+
+  bool reedStuck = (rtcArmedExt0Level == 0);
+  const char* rainSt = (getValidEquivalentH() <= 0.0f) ? ST_ERROR : (reedStuck ? ST_WARNING : ST_OK);
+  const char* reportSt = (rtcMissedReports > 0) ? ST_WARNING : ST_OK;
+
+  // ---- Stato complessivo ----
+  char errList[80] = "";
+  char warnList[80] = "";
+  int errCount = 0;
+  int warnCount = 0;
+  classifyModule("SHT",    shtSt,     errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  classifyModule("BMP",    bmpSt,     errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  classifyModule("RTC",    rtcSt,     errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  classifyModule("BATT",   rtcBattSt, errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  classifyModule("ETH",    ethSt,     errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  classifyModule("WIFI",   wifiSt,    errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  classifyModule("NTP",    ntpSt,     errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  classifyModule("BLYNK",  blynkSt,   errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  classifyModule("PWS",    pwsSt,     errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  classifyModule("RAIN",   rainSt,    errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  classifyModule("REPORT", reportSt,  errList, sizeof(errList), errCount, warnList, sizeof(warnList), warnCount);
+  const char* overallSt = (errCount > 0) ? ST_ERROR : ((warnCount > 0) ? ST_WARNING : ST_OK);
+
+  // ---- Informazioni di contesto ----
+  char ipBuf[16] = "";
+  const char* netIf = "Nessuna";
+  if (eth_connected) {
+    netIf = "ETH";
+    snprintf(ipBuf, sizeof(ipBuf), "%s", ETH.localIP().toString().c_str());
+  } else if (wifi_connected) {
+    netIf = "WiFi";
+    snprintf(ipBuf, sizeof(ipBuf), "%s", WiFi.localIP().toString().c_str());
+  }
+
+  char timeBuf[20] = "";
+  bool timeValid = isDateTimeValid(now);
+  if (timeValid) {
+    snprintf(timeBuf, sizeof(timeBuf), "%04d-%02d-%02d %02d:%02d:%02d",
+             now.year(), now.month(), now.day(), now.hour(), now.minute(), now.second());
+  }
+  char ntpDayBuf[12];
+  formatDayKey(LastNtpSyncDayKey, ntpDayBuf, sizeof(ntpDayBuf));
+
+  const char* resetStr = resetReasonToStr(rtcLastResetReason);
+
+  // ---- Costruzione JSON (chiavi piatte per template Home Assistant semplici) ----
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  StaticJsonDocument<1536> doc;
+#endif
+  doc["status"] = overallSt;
+  doc["errors"] = errCount;
+  doc["warnings"] = warnCount;
+  doc["errorlist"] = errList;
+  doc["warninglist"] = warnList;
+
+  // Chiavi storiche (compatibilita' v0.4.x)
+  doc["shtstatus"] = shtSt;
+  doc["bmpstatus"] = bmpSt;
+  doc["rtcstatus"] = rtcSt;
+  doc["ethstatus"] = ethSt;
+  doc["wifistatus"] = wifiSt;
+  doc["blynkstatus"] = blynkSt;
+
+  // Nuovi sottosistemi
+  doc["rtcbattery"] = rtcBattSt;
+  doc["ntpstatus"] = ntpSt;
+  doc["pwsstatus"] = pwsSt;
+  doc["rainstatus"] = rainSt;
+  doc["reportstatus"] = reportSt;
+
+  // Dettagli sensori
+  doc["shtsamples"] = shtValidSamples;
+  doc["bmpsamples"] = bmpValidSamples;
+  if (!isnan(rtcTempC) && rtcTempC > -40.0f && rtcTempC < 85.0f) {
+    doc["rtctemp"] = roundf(rtcTempC * 10.0f) / 10.0f;
+  }
+  doc["rainspikes"] = rtcRejectedSpikes;
+
+  // Dettagli rete e servizi
+  doc["netif"] = netIf;
+  doc["ip"] = ipBuf;
+  if (eth_connected) doc["ethspeed"] = ETH.linkSpeed();
+  if (wifi_connected) doc["wifirssi"] = WiFi.RSSI();
+  doc["ntpsync"] = ntpDayBuf;
+  doc["pwscode"] = pwsLastHttpCode;
+  doc["missedreports"] = rtcMissedReports;
+
+  // Dettagli sistema
+  doc["fw"] = BLYNK_FIRMWARE_VERSION;
+  doc["resetreason"] = resetStr;
+  doc["wakecause"] = wakeCauseToStr(cause);
+  doc["safetyresets"] = rtcSafetyResets;
+  doc["cycles"] = rtcCycleCount;
+  doc["awakems"] = (uint32_t)millis();
+  doc["freeheap"] = (uint32_t)ESP.getFreeHeap();
+  doc["interval"] = getSafeDeltaMinutes();
+  if (timeValid) {
+    doc["time"] = timeBuf;
+    doc["ts"] = (uint32_t)italianDateTimeToUtcEpoch(now);
+  }
+
+  static char payload[STATUS_PAYLOAD_SIZE];
+  size_t len = serializeJson(doc, payload, sizeof(payload));
+  if (len == 0 || len >= sizeof(payload) - 1) {
+    Serial.println("[MQTT] Report di stato troppo grande, pubblicazione annullata");
+    return false;
+  }
+  if (mqttClient.publish(mqtt_topic_error, payload, true)) {
+    Serial.printf("[MQTT] Report stato pubblicato (%u bytes): %s (errori=%d, avvisi=%d)\n",
+                  (unsigned int)len, overallSt, errCount, warnCount);
+    return true;
+  }
+  Serial.println("[MQTT] Errore pubblicazione report stato");
+  return false;
+}
+
+bool publishAllViaMQTT(float sessionRainMm, float dailyRainMm) {
+  if (!connectToMQTT()) return false;
 
   // 1) Pubblicazione dati meteo JSON (chiavi identiche per Home Assistant)
   if (isNonEmptyStr(mqtt_topic_data)) {
@@ -802,28 +1073,8 @@ void publishAllViaMQTT(float sessionRainMm, float dailyRainMm) {
     }
   }
 
-  // 2) Pubblicazione diagnostica stati (aggiornata dopo l'effettiva lettura sensori)
-  if (isNonEmptyStr(mqtt_topic_error)) {
-#if ARDUINOJSON_VERSION_MAJOR >= 7
-    JsonDocument errDoc;
-#else
-    StaticJsonDocument<256> errDoc;
-#endif
-    errDoc["shtstatus"] = sht_error ? "Errore" : "Ok";
-    errDoc["bmpstatus"] = bmp_error ? "Errore" : "Ok";
-    errDoc["rtcstatus"] = rtc_connected ? "Ok" : "Errore";
-    errDoc["ethstatus"] = eth_connected ? "Ok" : "Errore";
-    errDoc["wifistatus"] = wifi_connected ? "Ok" : "Errore";
-    errDoc["blynkstatus"] = blynk_error ? "Errore" : "Ok";
-
-    char errPayload[256];
-    size_t errLen = serializeJson(errDoc, errPayload, sizeof(errPayload));
-    if (errLen > 0 && mqttClient.publish(mqtt_topic_error, errPayload, true)) {
-      Serial.println("[MQTT] Status pubblicati correttamente");
-    } else {
-      Serial.println("[MQTT] Errore pubblicazione status");
-    }
-  }
+  // 2) Report diagnostico esteso (aggiornato dopo l'effettiva lettura sensori e gli invii HTTP)
+  bool statusOk = publishStatusReport();
 
   // Flush controllato dei pacchetti TCP prima del deep sleep
   for (int i = 0; i < 5; i++) {
@@ -832,6 +1083,7 @@ void publishAllViaMQTT(float sessionRainMm, float dailyRainMm) {
   }
   mqttClient.disconnect();
   safeDelay(30);
+  return statusOk;
 }
 
 /*==============================================================================
@@ -967,10 +1219,22 @@ void setup() {
   Serial.begin(115200);
 
   // 3) Ripristina stato pioggia da NVS dopo power-on, brownout, watchdog o OTA
-  if (cause == ESP_SLEEP_WAKEUP_UNDEFINED || rtcMagic != RTC_STATE_MAGIC) {
+  bool coldStart = (cause == ESP_SLEEP_WAKEUP_UNDEFINED || rtcMagic != RTC_STATE_MAGIC);
+  if (coldStart) {
+    if (rtcMagic != RTC_STATE_MAGIC) {
+      // RAM RTC non inizializzata (distacco alimentazione): azzera i contatori diagnostici
+      rtcCycleCount = 0;
+      rtcMissedReports = 0;
+      rtcSafetyResets = 0;
+      rtcSafetyResetPending = false;
+      rtcBatteryWarning = false;
+    }
     rtcMagic = RTC_STATE_MAGIC;
     rtcArmedExt0Level = 1;
     rtcRejectedSpikes = 0;
+    // Un riavvio forzato dal supervisore anti-blocco appare come reset software: lo si distingue
+    rtcLastResetReason = rtcSafetyResetPending ? RESET_REASON_SAFETY_TIMEOUT : (uint8_t)esp_reset_reason();
+    rtcSafetyResetPending = false;
     loadRainStateFromNVS();
   }
 
@@ -1048,6 +1312,15 @@ void setup() {
 
   timeClient.begin();
 
+  // Diagnostica batteria tampone RTC: il flag OSF del DS3231 indica che l'oscillatore si e' fermato
+  // durante l'ultima mancanza di alimentazione (batteria scarica/assente). Il flag resta memorizzato
+  // fino al successivo avvio a freddo con orario conservato correttamente.
+  if (rtc_connected && rtc.lostPower()) {
+    rtcBatteryWarning = true;
+  } else if (coldStart && rtc_connected) {
+    rtcBatteryWarning = false;
+  }
+
   // Sincronizzazione orario NTP -> RTC (al primo avvio, batteria scarica o 1 volta al giorno)
   if (!OFFLINE_MOD && (eth_connected || wifi_connected)) {
     bool needNtpSync = !rtc_connected ||
@@ -1055,7 +1328,7 @@ void setup() {
                        !isDateTimeValid(now) ||
                        (getDayKey(now) != LastNtpSyncDayKey);
     if (needNtpSync) {
-      updateRTC();
+      ntpResult = updateRTC() ? NTP_SYNC_OK : NTP_SYNC_FAILED;
     }
   } else if (!rtc_connected && !OFFLINE_MOD) {
     Serial.println("[RTC] Assente e nessuna rete disponibile: riprovo al prossimo ciclo");
@@ -1093,6 +1366,7 @@ void loop() {
 
   if (needFullRead) {
     Serial.println("\n==== NUOVA LETTURA SENSORI ====");
+    rtcCycleCount++;
     timeStamp();
     Serial.println("Firmware: " + String(BLYNK_FIRMWARE_VERSION));
 
@@ -1140,11 +1414,17 @@ void loop() {
         }
       }
       sendDataViaHTTP(sessionRainMm, dailyRainMm);
-      publishAllViaMQTT(sessionRainMm, dailyRainMm);
+      if (publishAllViaMQTT(sessionRainMm, dailyRainMm)) {
+        // Report consegnato: azzera i contatori "una tantum" gia' comunicati
+        rtcMissedReports = 0;
+      } else {
+        rtcMissedReports++;
+      }
     } else if (OFFLINE_MOD) {
       Serial.println("[NET] Modalita' offline attiva, skip invio");
     } else {
       Serial.println("[NET] Nessuna connessione attiva per invio");
+      rtcMissedReports++;
     }
 
     if (isDateTimeValid(now)) {
