@@ -971,10 +971,11 @@ bool publishStatusReport() {
   const char* resetStr = resetReasonToStr(rtcLastResetReason);
 
   // ---- Costruzione JSON (chiavi piatte per template Home Assistant semplici) ----
+  // Documento allocato nello heap (anche con ArduinoJson v6) per non gravare sullo stack del loop
 #if ARDUINOJSON_VERSION_MAJOR >= 7
   JsonDocument doc;
 #else
-  StaticJsonDocument<1536> doc;
+  DynamicJsonDocument doc(1536);
 #endif
   doc["status"] = overallSt;
   doc["errors"] = errCount;
@@ -1030,13 +1031,30 @@ bool publishStatusReport() {
 
   static char payload[STATUS_PAYLOAD_SIZE];
   size_t len = serializeJson(doc, payload, sizeof(payload));
-  if (len == 0 || len >= sizeof(payload) - 1) {
-    Serial.println("[MQTT] Report di stato troppo grande, pubblicazione annullata");
-    return false;
-  }
-  if (mqttClient.publish(mqtt_topic_error, payload, true)) {
+  bool sizeOk = (len > 0 && len < sizeof(payload) - 1);
+  if (sizeOk && mqttClient.publish(mqtt_topic_error, payload, true)) {
     Serial.printf("[MQTT] Report stato pubblicato (%u bytes): %s (errori=%d, avvisi=%d)\n",
                   (unsigned int)len, overallSt, errCount, warnCount);
+    return true;
+  }
+
+  // Fallback: report compatto (formato storico + causa del fallimento) per non restare senza diagnostica
+  int mqttState = mqttClient.state();
+  Serial.printf("[MQTT] Report esteso non pubblicato (%u bytes, overflow=%d, mqtt rc=%d): invio report compatto\n",
+                (unsigned int)len, sizeOk ? 0 : 1, mqttState);
+  if (!mqttClient.connected()) {
+    connectToMQTT();
+  }
+  char compact[384];
+  snprintf(compact, sizeof(compact),
+           "{\"status\":\"%s\",\"errors\":%d,\"warnings\":%d,\"errorlist\":\"%s\",\"warninglist\":\"%s\","
+           "\"shtstatus\":\"%s\",\"bmpstatus\":\"%s\",\"rtcstatus\":\"%s\",\"ethstatus\":\"%s\","
+           "\"wifistatus\":\"%s\",\"blynkstatus\":\"%s\",\"fw\":\"%s\",\"reportfail\":\"len=%u rc=%d\"}",
+           overallSt, errCount, warnCount, errList, warnList,
+           shtSt, bmpSt, rtcSt, ethSt, wifiSt, blynkSt, BLYNK_FIRMWARE_VERSION,
+           (unsigned int)len, mqttState);
+  if (mqttClient.publish(mqtt_topic_error, compact, true)) {
+    Serial.println("[MQTT] Report compatto pubblicato");
     return true;
   }
   Serial.println("[MQTT] Errore pubblicazione report stato");
