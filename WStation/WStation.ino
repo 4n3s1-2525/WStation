@@ -164,7 +164,6 @@ RTC_DATA_ATTR uint32_t rtcMissedReports = 0;   // Cicli consecutivi senza report
 RTC_DATA_ATTR uint32_t rtcSafetyResets = 0;    // Riavvii forzati dal supervisore anti-blocco
 RTC_DATA_ATTR uint8_t rtcLastResetReason = 0;  // esp_reset_reason_t dell'ultimo avvio non da deep sleep
 RTC_DATA_ATTR bool rtcSafetyResetPending = false; // true tra il timeout del supervisore e il successivo avvio
-RTC_DATA_ATTR bool rtcBatteryWarning = false;  // DS3231 ha perso l'orario (batteria tampone scarica)
 
 // Variabili volatile per acquisizione scatti pluviometro a MCU sveglio
 static volatile uint32_t isrPulseStartUs = 0;
@@ -903,7 +902,8 @@ bool publishStatusReport() {
     rtcTempC = rtc.getTemperature();
   }
   const char* rtcSt = (rtc_connected && rtcTimeOk) ? ST_OK : ST_ERROR;
-  const char* rtcBattSt = !rtc_connected ? ST_NA : (rtcBatteryWarning ? ST_WARNING : ST_OK);
+  // Stato batteria tampone non rilevato (lettura del flag lostPower() rimossa volutamente)
+  const char* rtcBattSt = ST_NA;
 
   // Ethernet e' il collegamento primario: se si e' in fallback WiFi e' un avviso, non un guasto
   const char* ethSt = eth_connected ? ST_OK : (wifi_connected ? ST_WARNING : ST_ERROR);
@@ -1245,7 +1245,6 @@ void setup() {
       rtcMissedReports = 0;
       rtcSafetyResets = 0;
       rtcSafetyResetPending = false;
-      rtcBatteryWarning = false;
     }
     rtcMagic = RTC_STATE_MAGIC;
     rtcArmedExt0Level = 1;
@@ -1329,15 +1328,6 @@ void setup() {
   }
 
   timeClient.begin();
-
-  // Diagnostica batteria tampone RTC: il flag OSF del DS3231 indica che l'oscillatore si e' fermato
-  // durante l'ultima mancanza di alimentazione (batteria scarica/assente). Il flag resta memorizzato
-  // fino al successivo avvio a freddo con orario conservato correttamente.
-  if (rtc_connected && rtc.lostPower()) {
-    rtcBatteryWarning = true;
-  } else if (coldStart && rtc_connected) {
-    rtcBatteryWarning = false;
-  }
 
   // Sincronizzazione orario NTP -> RTC (al primo avvio, batteria scarica o 1 volta al giorno)
   if (!OFFLINE_MOD && (eth_connected || wifi_connected)) {
