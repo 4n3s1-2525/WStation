@@ -1,5 +1,5 @@
 # =============================================================================
-# WStation - Report diagnostico esteso (firmware stazione >= 0.5.0)
+# WStation - Report diagnostico esteso (firmware stazione >= 0.5.0, autoriparazione >= 0.6.0)
 # Topic: wstation/error  (mqtt_topic_error in config.h)
 #
 # Come usarlo: incolla queste voci sotto la sezione "sensor:" e "binary_sensor:"
@@ -364,6 +364,37 @@ mqtt:
       unique_id: mqtt_wstation_lastreport
       device: *wstation_device
 
+    # ---------------------------------------------------------------------------
+    # Autoriparazione (firmware >= 0.6.0)
+    # ---------------------------------------------------------------------------
+    - name: "WStation Autoriparazioni"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.repairs | default(none) }}"
+      state_class: total_increasing
+      expire_after: 3600
+      icon: mdi:auto-fix
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_repairs
+      device: *wstation_device
+
+    - name: "WStation Ultima autoriparazione"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.lastrepair | default('') or 'Nessuna' }}"
+      expire_after: 3600
+      icon: mdi:wrench-clock
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_lastrepair
+      device: *wstation_device
+
+    - name: "WStation Servizi sospesi"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.paused | default('') or 'Nessuno' }}"
+      expire_after: 3600
+      icon: mdi:pause-circle-outline
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_paused
+      device: *wstation_device
+
   binary_sensor:
     # ON = problema presente (utile per automazioni e notifiche)
     - name: "WStation Problema"
@@ -389,4 +420,13 @@ mqtt:
       expire_after: 3600
       entity_category: diagnostic
       unique_id: mqtt_wstation_rtcbattery_low
+      device: *wstation_device
+
+    - name: "WStation Risparmio WiFi dopo brownout"
+      state_topic: "wstation/error"
+      value_template: "{{ 'ON' if value_json.lowpower | default(false) else 'OFF' }}"
+      device_class: problem
+      expire_after: 3600
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_lowpower
       device: *wstation_device
