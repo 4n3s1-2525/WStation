@@ -1,9 +1,30 @@
 /*
   Stazione Meteo ESP32 con Ethernet/WiFi (Olimex ESP32-PoE-ISO)
   Autore originale: Anesi Christian
-  Versione 0.5.0 (Safe Edition) - Stabilita' garantita, zero codice custom boot/IRAM,
-                                  persistenza NVS anti-usura, filtro pluviometro e
-                                  report diagnostico esteso di tutti i sottosistemi
+  Versione 0.6.0 (Safe Edition + Autoriparazione) - Stabilita' garantita, zero codice custom boot/IRAM,
+                                  persistenza NVS anti-usura, filtro pluviometro,
+                                  report diagnostico esteso e recupero automatico dei guasti
+
+  Novita' v0.6.0 - Autoriparazione: prima di segnalare un errore la stazione prova da sola a
+  risolverlo, con interventi via via piu' incisivi, e scrive nel report cosa ha fatto.
+  - SHT35: driver interno con verifica CRC di ogni lettura (la libreria precedente la ignorava),
+    misura single-shot (meno autoriscaldamento), scala di recupero soft reset -> sblocco bus I2C,
+    rilevamento valori bloccati e salti impossibili, riscaldatore anti-condensa dopo ore a 100% UR.
+  - BMP280: controllo che il sensore sia ancora in modalita' normale (dopo un calo di tensione
+    torna in sleep e ripete l'ultimo valore), soft reset, sblocco bus I2C, valori bloccati.
+  - Bus I2C: sblocco della linea SDA tenuta bassa da un sensore (9 impulsi di clock + STOP,
+    procedura standard NXP UM10204) eseguito solo quando serve, con API Arduino standard.
+  - RTC: rilevamento salti d'orario confrontando il DS3231 con il timer interno dell'ESP32,
+    con risincronizzazione NTP immediata; server NTP di riserva se pool.ntp.org non risponde.
+  - Rete: secondo tentativo WiFi, riconnessione MQTT con attese crescenti, potenza WiFi ridotta
+    dopo un brownout, nuovo tentativo rapido (2 min) quando un guasto compare per la prima volta.
+  - Servizi: un servizio che blocca la stazione (riavvio anti-blocco o crash durante Blynk,
+    NTP o PWSWeather) viene sospeso per alcuni cicli, cosi' il resto continua a funzionare;
+    lo stesso dopo ripetuti fallimenti consecutivi. Dopo 3 riavvii anomali di fila la stazione
+    entra in modalita' provvisoria (solo sensori e MQTT).
+  - Dati: la pioggia di sessione non consegnata via MQTT viene conservata e reinviata.
+  - Errori: un sensore che non risponde e' segnalato come "Avviso" al primo ciclo e come
+    "Errore" solo se il guasto persiste (SENSOR_ERROR_AFTER_CYCLES, default 2).
 
   Novita' v0.5.0:
   - Report di stato MQTT esteso (topic mqtt_topic_error): stato complessivo, elenco errori/avvisi,
@@ -33,7 +54,7 @@
 
 #include "config.h"         // File di configurazione credenziali e costanti
 #define BLYNK_PRINT Serial  // Abilita debug Blynk su Serial
-#define BLYNK_FIRMWARE_VERSION "0.5.0"
+#define BLYNK_FIRMWARE_VERSION "0.6.0"
 
 // Fallback di retrocompatibilita' se si mantiene il vecchio config.h della v0.3.0
 #ifndef RAIN_DEBOUNCE_MS
@@ -58,11 +79,36 @@
 #define MAX_OTA_SECONDS 240UL
 #endif
 
+// Parametri autoriparazione (sovrascrivibili da config.h)
+#ifndef SENSOR_ERROR_AFTER_CYCLES
+#define SENSOR_ERROR_AFTER_CYCLES 2         // Cicli consecutivi in errore prima di segnalare "Errore"
+#endif
+#ifndef QUICK_RETRY_SECONDS
+#define QUICK_RETRY_SECONDS 120             // Nuovo tentativo anticipato quando un guasto compare
+#endif
+#ifndef FROZEN_VALUE_CYCLES
+#define FROZEN_VALUE_CYCLES 6               // Letture identiche consecutive = sensore bloccato
+#endif
+#ifndef SHT_HEATER_AFTER_CYCLES
+#define SHT_HEATER_AFTER_CYCLES 6           // Cicli consecutivi a UR >= 99% prima del riscaldatore
+#endif
+#ifndef SHT_HEATER_SECONDS
+#define SHT_HEATER_SECONDS 10               // Durata riscaldatore anti-condensa SHT35
+#endif
+#ifndef SERVICE_FAILS_BEFORE_PAUSE
+#define SERVICE_FAILS_BEFORE_PAUSE 3        // Fallimenti consecutivi di Blynk/PWS prima della pausa
+#endif
+#ifndef SERVICE_PAUSE_CYCLES
+#define SERVICE_PAUSE_CYCLES 3              // Cicli di pausa dopo fallimenti ripetuti
+#endif
+#ifndef SERVICE_HANG_PAUSE_CYCLES
+#define SERVICE_HANG_PAUSE_CYCLES 6         // Cicli di pausa per un servizio che ha bloccato la stazione
+#endif
+
 // Librerie standard ufficiali
 #include <BlynkSimpleEsp32.h>
 #include <Arduino.h>
 #include <Wire.h>
-#include <ArtronShop_SHT3x.h>
 #include <RTClib.h>
 #include <NTPClient.h>
 #include <WiFiUdp.h>
@@ -101,8 +147,10 @@ static constexpr uint64_t US_TO_S_FACTOR = 1000000ULL;
 static constexpr uint32_t RTC_STATE_MAGIC = 0x57533431UL;  // "WS41"
 static constexpr float GRAD_TERMICO = 0.0065f;
 static constexpr int SENSOR_MEDIAN_SAMPLES = 5;
-static constexpr uint16_t MQTT_BUFFER_SIZE = 1536;     // Report diagnostico esteso (~900 byte)
-static constexpr size_t STATUS_PAYLOAD_SIZE = 1280;
+static constexpr uint16_t MQTT_BUFFER_SIZE = 2048;     // Report diagnostico esteso (~1200 byte)
+static constexpr size_t STATUS_PAYLOAD_SIZE = 1792;
+static constexpr uint8_t SHT_I2C_ADDR = 0x44;
+static constexpr uint8_t BMP_I2C_ADDR = 0x76;
 static constexpr uint8_t RESET_REASON_SAFETY_TIMEOUT = 0xFE; // Codice interno: riavvio da supervisore anti-blocco
 
 // Stati globali periferiche e rete
@@ -130,9 +178,20 @@ static bool pwsOk = false;             // esito ultimo invio PWSWeather
 static int pwsLastHttpCode = 0;        // ultimo codice HTTP (o errore HTTPClient negativo)
 static int shtValidSamples = 0;        // campioni validi usati per la mediana SHT35
 static int bmpValidSamples = 0;        // campioni validi usati per la mediana BMP280
+static bool mqttDataOk = false;        // dati meteo consegnati al broker in questo ciclo
+static bool shtHeaterPending = false;  // riscaldatore anti-condensa da attivare a fine ciclo
+static bool forceNtpSync = false;      // orario RTC sospetto: risincronizzazione immediata
+static char repairNow[96] = "";        // interventi di autoriparazione eseguiti in questo ciclo
+
+// Servizi che possono essere sospesi temporaneamente se falliscono o bloccano la stazione
+enum ServiceId : uint8_t { SVC_BLYNK = 0, SVC_NTP, SVC_PWS, SVC_COUNT };
+static const char* const SERVICE_NAMES[SVC_COUNT] = { "BLYNK", "NTP", "PWS" };
+static bool svcPausedNow[SVC_COUNT] = { false, false, false };
+
+// Fase in corso, salvata in RAM RTC: dopo un blocco o un crash indica quale operazione l'ha causato
+enum Phase : uint8_t { PH_SLEEP = 0, PH_BOOT, PH_NET, PH_BLYNK, PH_NTP, PH_SENSORS, PH_PWS, PH_MQTT };
 
 // Oggetti hardware e servizi
-ArtronShop_SHT3x sht3x(0x44, &Wire);  // Sensore SHT35 (indirizzo I2C 0x44)
 RTC_DS3231 rtc;                       // Orologio RTC DS3231
 Adafruit_BMP280 bmp;                  // Sensore pressione BMP280
 Preferences prefs;                    // Memoria non volatile NVS
@@ -164,6 +223,27 @@ RTC_DATA_ATTR uint32_t rtcMissedReports = 0;   // Cicli consecutivi senza report
 RTC_DATA_ATTR uint32_t rtcSafetyResets = 0;    // Riavvii forzati dal supervisore anti-blocco
 RTC_DATA_ATTR uint8_t rtcLastResetReason = 0;  // esp_reset_reason_t dell'ultimo avvio non da deep sleep
 RTC_DATA_ATTR bool rtcSafetyResetPending = false; // true tra il timeout del supervisore e il successivo avvio
+// Stato autoriparazione (azzerato solo alla perdita della RAM RTC)
+RTC_DATA_ATTR uint8_t rtcPhase = PH_SLEEP;        // Fase in corso (letta dopo un riavvio anomalo)
+RTC_DATA_ATTR uint8_t rtcAbnormalStreak = 0;      // Riavvii anomali consecutivi (crash/blocco)
+RTC_DATA_ATTR bool rtcLowPowerMode = false;       // Attivato da un brownout: potenza WiFi ridotta
+RTC_DATA_ATTR uint8_t rtcSvcFails[SVC_COUNT] = { 0, 0, 0 };  // Fallimenti consecutivi per servizio
+RTC_DATA_ATTR uint8_t rtcSvcPause[SVC_COUNT] = { 0, 0, 0 };  // Cicli di sospensione residui
+RTC_DATA_ATTR uint16_t rtcShtFailCycles = 0;      // Cicli consecutivi con SHT35 in errore
+RTC_DATA_ATTR uint16_t rtcBmpFailCycles = 0;      // Cicli consecutivi con BMP280 in errore
+RTC_DATA_ATTR float rtcShtLastT = NAN;            // Ultima temperatura valida (salti e blocchi)
+RTC_DATA_ATTR float rtcShtLastH = NAN;
+RTC_DATA_ATTR uint32_t rtcShtLastCycle = 0;
+RTC_DATA_ATTR uint8_t rtcShtSameCount = 0;
+RTC_DATA_ATTR uint8_t rtcShtSatCount = 0;         // Cicli consecutivi a umidita' satura
+RTC_DATA_ATTR float rtcBmpLastRaw = NAN;          // Ultima pressione grezza valida (blocchi)
+RTC_DATA_ATTR uint8_t rtcBmpSameCount = 0;
+RTC_DATA_ATTR uint32_t rtcPrevUtcEpoch = 0;       // Orario RTC (UTC) e timer interno all'ultimo sleep
+RTC_DATA_ATTR uint64_t rtcPrevMonoMs = 0;
+RTC_DATA_ATTR bool rtcLastWasQuickRetry = false;  // Evita tentativi rapidi a catena
+RTC_DATA_ATTR uint64_t rtcQuickRetryDueMs = 0;    // Scadenza del tentativo rapido programmato
+RTC_DATA_ATTR uint32_t rtcRepairCount = 0;        // Interventi di autoriparazione dall'accensione
+RTC_DATA_ATTR char rtcLastRepair[48] = "";        // Ultimo intervento (con data/ora se disponibile)
 
 // Variabili volatile per acquisizione scatti pluviometro a MCU sveglio
 static volatile uint32_t isrPulseStartUs = 0;
@@ -215,7 +295,7 @@ const char* wakeCauseToStr(esp_sleep_wakeup_cause_t c);
 void formatDayKey(int dayKey, char* out, size_t len);
 bool publishStatusReport();
 bool publishAllViaMQTT(float sessionRainMm, float dailyRainMm);
-void enterDeepSleep(bool justCompletedFullRead);
+void enterDeepSleep(bool justCompletedFullRead, int quickRetrySeconds = 0);
 void timeStamp();
 void reboot();
 
@@ -385,15 +465,149 @@ void safeDelay(uint32_t ms) {
 }
 
 /*==============================================================================
+  AUTORIPARAZIONE: REGISTRO INTERVENTI, SERVIZI SOSPENDIBILI E BUDGET DI VEGLIA
+==============================================================================*/
+// Registra un intervento di autoriparazione: compare nel report (repairnow / lastrepair)
+void logRepair(const char* what) {
+  Serial.printf("[REPAIR] %s\n", what);
+  rtcRepairCount++;
+
+  size_t used = strlen(repairNow);
+  if (used + strlen(what) + 2 < sizeof(repairNow)) {
+    if (used > 0) strncat(repairNow, ",", sizeof(repairNow) - used - 1);
+    strncat(repairNow, what, sizeof(repairNow) - strlen(repairNow) - 1);
+  }
+
+  if (isDateTimeValid(now)) {
+    snprintf(rtcLastRepair, sizeof(rtcLastRepair), "%02d/%02d %02d:%02d %s",
+             now.day(), now.month(), now.hour(), now.minute(), what);
+  } else {
+    snprintf(rtcLastRepair, sizeof(rtcLastRepair), "%s", what);
+  }
+}
+
+void setPhase(uint8_t phase) {
+  rtcPhase = phase;
+}
+
+// Millisecondi rimasti prima che intervenga il supervisore anti-blocco
+uint32_t awakeBudgetLeftMs() {
+  uint32_t limitMs = (uint32_t)MAX_AWAKE_SECONDS * 1000UL;
+  uint32_t elapsed = millis();
+  return (elapsed >= limitMs) ? 0 : (limitMs - elapsed);
+}
+
+// Una volta per ciclo di lettura completo: consuma un ciclo di pausa per ogni servizio sospeso
+void tickServicePauses() {
+  for (int i = 0; i < SVC_COUNT; i++) {
+    svcPausedNow[i] = (rtcSvcPause[i] > 0);
+    if (svcPausedNow[i]) {
+      rtcSvcPause[i]--;
+      Serial.printf("[REPAIR] %s in pausa (ancora %u cicli)\n", SERVICE_NAMES[i], (unsigned int)rtcSvcPause[i]);
+    }
+  }
+}
+
+// false se il servizio e' sospeso in questo ciclo
+bool serviceAllowed(ServiceId svc) {
+  return !svcPausedNow[svc];
+}
+
+void pauseService(ServiceId svc, uint8_t cycles, const char* why) {
+  rtcSvcPause[svc] = cycles;
+  rtcSvcFails[svc] = 0;
+  char msg[40];
+  snprintf(msg, sizeof(msg), "%s sospeso (%s)", SERVICE_NAMES[svc], why);
+  logRepair(msg);
+}
+
+// Esito di un servizio: dopo troppi fallimenti di fila lo si mette in pausa per risparmiare veglia
+void serviceResult(ServiceId svc, bool ok) {
+  if (ok) {
+    rtcSvcFails[svc] = 0;
+    return;
+  }
+  if (rtcSvcFails[svc] < 255) rtcSvcFails[svc]++;
+  if (rtcSvcFails[svc] >= SERVICE_FAILS_BEFORE_PAUSE) {
+    pauseService(svc, SERVICE_PAUSE_CYCLES, "errori");
+  }
+}
+
+// Dopo un riavvio anomalo: individua l'operazione che l'ha causato e la sospende
+void handleAbnormalReset(uint8_t hungPhase, bool safetyTimeout) {
+  if (rtcAbnormalStreak < 255) rtcAbnormalStreak++;
+  Serial.printf("[REPAIR] Riavvio anomalo (%s) durante la fase %u, consecutivi=%u\n",
+                safetyTimeout ? "blocco" : "crash", (unsigned int)hungPhase, (unsigned int)rtcAbnormalStreak);
+
+  switch (hungPhase) {
+    case PH_BLYNK: pauseService(SVC_BLYNK, SERVICE_HANG_PAUSE_CYCLES, "blocco"); break;
+    case PH_NTP:   pauseService(SVC_NTP,   SERVICE_HANG_PAUSE_CYCLES, "blocco"); break;
+    case PH_PWS:   pauseService(SVC_PWS,   SERVICE_HANG_PAUSE_CYCLES, "blocco"); break;
+    default: break;
+  }
+
+  // Riavvii anomali ripetuti in fasi diverse: modalita' provvisoria, restano solo sensori e MQTT
+  if (rtcAbnormalStreak >= 3) {
+    rtcSvcPause[SVC_BLYNK] = SERVICE_HANG_PAUSE_CYCLES;
+    rtcSvcPause[SVC_PWS] = SERVICE_HANG_PAUSE_CYCLES;
+    logRepair("Modalita' provvisoria");
+  }
+}
+
+/*==============================================================================
   GESTIONE SICURA BUS I2C E FILTRAGGIO MEDIANO SENSORI
 ==============================================================================*/
-// Reset pulito tramite API ufficiale TwoWire (nessun bit-banging manuale sui pin)
-void resetI2CController() {
-  Serial.println("[I2C] Reinizializzazione controller hardware I2C...");
+// Sblocco del bus I2C (NXP UM10204 par. 3.1.16): se un sensore e' rimasto a meta' di un byte
+// tiene SDA bassa e blocca tutto il bus. Si generano fino a 9 impulsi di clock finche' rilascia
+// SDA, poi una condizione di STOP. Solo pinMode/digitalWrite standard, nessun registro SoC.
+// Ritorna true se il bus risulta libero al termine.
+bool recoverI2CBus() {
   Wire.end();
-  safeDelay(20);
+  pinMode(SDA, INPUT_PULLUP);
+  pinMode(SCL, INPUT_PULLUP);
+  delayMicroseconds(20);
+
+  bool sclLow = (digitalRead(SCL) == LOW);
+  bool sdaLow = (digitalRead(SDA) == LOW);
+  bool freed = !sdaLow && !sclLow;
+
+  if (sclLow) {
+    // Clock tenuto basso da un dispositivo: non recuperabile via software
+    Serial.println("[I2C] Linea SCL bloccata bassa");
+  } else if (sdaLow) {
+    Serial.println("[I2C] Linea SDA bloccata bassa: invio impulsi di sblocco");
+    pinMode(SCL, OUTPUT_OPEN_DRAIN);
+    digitalWrite(SCL, HIGH);
+    for (int i = 0; i < 9 && digitalRead(SDA) == LOW; i++) {
+      digitalWrite(SCL, LOW);
+      delayMicroseconds(10);
+      digitalWrite(SCL, HIGH);
+      delayMicroseconds(10);
+    }
+    // Condizione di STOP: SDA da bassa ad alta con SCL alta
+    pinMode(SDA, OUTPUT_OPEN_DRAIN);
+    digitalWrite(SDA, LOW);
+    delayMicroseconds(10);
+    digitalWrite(SCL, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(SDA, HIGH);
+    delayMicroseconds(10);
+    pinMode(SDA, INPUT_PULLUP);
+    pinMode(SCL, INPUT_PULLUP);
+    delayMicroseconds(20);
+    freed = (digitalRead(SDA) == HIGH) && (digitalRead(SCL) == HIGH);
+    Serial.println(freed ? "[I2C] Bus sbloccato" : "[I2C] Bus ancora bloccato");
+  }
+
   Wire.begin();
   Wire.setTimeOut(50);
+  return freed;
+}
+
+// Reset pulito tramite API ufficiale TwoWire, preceduto dallo sblocco del bus se serve
+void resetI2CController() {
+  Serial.println("[I2C] Reinizializzazione controller hardware I2C...");
+  recoverI2CBus();
   safeDelay(20);
 }
 
@@ -413,22 +627,85 @@ float computeMedian(float* arr, int n) {
   return (arr[(n / 2) - 1] + arr[n / 2]) * 0.5f;
 }
 
-bool readSHT35Filtered() {
-  shtValidSamples = 0;
-  if (sht_error) {
-    sht_error = !sht3x.begin();
-    if (sht_error) return false;
+// ---- Driver SHT35 interno (datasheet Sensirion SHT3x-DIS) ----
+// Rispetto alla libreria usata fino alla v0.5.0 verifica il CRC di ogni lettura (un bit
+// corrotto sul cavo produceva valori assurdi accettati come validi) e usa la misura
+// single-shot invece della modalita' periodica a 10 Hz, che scaldava il sensore.
+static uint8_t sht3xCrc8(const uint8_t* data, int len) {
+  uint8_t crc = 0xFF;
+  for (int i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (int b = 0; b < 8; b++) {
+      crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x31) : (uint8_t)(crc << 1);
+    }
   }
+  return crc;
+}
 
-  float tempSamples[SENSOR_MEDIAN_SAMPLES];
-  float humSamples[SENSOR_MEDIAN_SAMPLES];
+static bool sht3xCommand(uint16_t cmd) {
+  Wire.beginTransmission(SHT_I2C_ADDR);
+  Wire.write((uint8_t)(cmd >> 8));
+  Wire.write((uint8_t)(cmd & 0xFF));
+  return Wire.endTransmission() == 0;
+}
+
+// Ferma l'eventuale modalita' periodica, esegue il soft reset e spegne il riscaldatore
+bool sht3xBegin() {
+  sht3xCommand(0x3093);           // Break: esce dalla modalita' periodica (firmware precedenti)
+  delay(2);
+  bool ok = sht3xCommand(0x30A2); // Soft reset
+  delay(3);
+  if (ok) {
+    sht3xCommand(0x3066);         // Riscaldatore spento (in caso di riavvio durante il ciclo)
+    delay(1);
+    sht3xCommand(0x3041);         // Azzera il registro di stato
+    delay(1);
+  }
+  return ok;
+}
+
+bool sht3xSetHeater(bool on) {
+  return sht3xCommand(on ? 0x306D : 0x3066);
+}
+
+// Lettura registro di stato (bit 13 = riscaldatore acceso)
+bool sht3xReadStatus(uint16_t& status) {
+  if (!sht3xCommand(0xF32D)) return false;
+  delay(1);
+  if (Wire.requestFrom(SHT_I2C_ADDR, (uint8_t)3) != 3) return false;
+  uint8_t rx[3];
+  for (int i = 0; i < 3; i++) rx[i] = Wire.read();
+  if (sht3xCrc8(rx, 2) != rx[2]) return false;
+  status = ((uint16_t)rx[0] << 8) | rx[1];
+  return true;
+}
+
+// Misura single-shot, alta ripetibilita', senza clock stretching. 0 = ok, 1 = nessuna risposta, 2 = CRC errato
+static uint8_t sht3xMeasure(float& t, float& h) {
+  if (!sht3xCommand(0x2400)) return 1;
+  safeDelay(16);                  // Tempo massimo di misura: 15.5 ms
+  if (Wire.requestFrom(SHT_I2C_ADDR, (uint8_t)6) != 6) return 1;
+  uint8_t rx[6];
+  for (int i = 0; i < 6; i++) rx[i] = Wire.read();
+  if (sht3xCrc8(rx, 2) != rx[2] || sht3xCrc8(rx + 3, 2) != rx[5]) return 2;
+
+  uint16_t tTicks = ((uint16_t)rx[0] << 8) | rx[1];
+  uint16_t hTicks = ((uint16_t)rx[3] << 8) | rx[4];
+  t = -45.0f + (175.0f * ((float)tTicks / 65535.0f));
+  h = 100.0f * ((float)hTicks / 65535.0f);
+  if (h > 100.0f) h = 100.0f;
+  if (h < 0.0f) h = 0.0f;
+  return 0;
+}
+
+// Raccoglie fino a 5 campioni validi; ritorna quanti ne ha ottenuti
+static int collectSHT35(float* tempSamples, float* humSamples, int& crcErrors) {
   int validCount = 0;
-
   for (int attempt = 0; attempt < SENSOR_MEDIAN_SAMPLES + 2 && validCount < SENSOR_MEDIAN_SAMPLES; attempt++) {
-    if (sht3x.measure()) {
-      float t = sht3x.temperature();
-      float h = sht3x.humidity();
-
+    float t = NAN, h = NAN;
+    uint8_t res = sht3xMeasure(t, h);
+    if (res == 2) crcErrors++;
+    if (res == 0) {
       // Accetta 0.0 C reali invernali, scarta solo il frame nullo (0.0 C e 0.0 % simultanei) o fuori scala
       bool uninitializedGlitch = (fabsf(t) < 0.001f && fabsf(h) < 0.001f);
       if (isfinite(t) && isfinite(h) && !uninitializedGlitch &&
@@ -439,46 +716,151 @@ bool readSHT35Filtered() {
         validCount++;
       }
     }
-    safeDelay(35);
+    safeDelay(20);
+  }
+  return validCount;
+}
+
+// Lettura SHT35 con scala di autoriparazione:
+//   livello 0: lettura normale (servono almeno 3 campioni validi su 5)
+//   livello 1: soft reset del sensore e nuova lettura
+//   livello 2: sblocco bus I2C + reinizializzazione e nuova lettura
+// Poi controlli di plausibilita' (salti impossibili, valori bloccati, condensa).
+bool readSHT35Filtered() {
+  shtValidSamples = 0;
+  float tempSamples[SENSOR_MEDIAN_SAMPLES];
+  float humSamples[SENSOR_MEDIAN_SAMPLES];
+  int validCount = 0;
+  int crcErrors = 0;
+  int level = 0;
+
+  for (level = 0; level < 3; level++) {
+    if (level == 1) {
+      Serial.println("[SHT35] Lettura insufficiente: soft reset del sensore");
+      sht3xBegin();
+    } else if (level == 2) {
+      Serial.println("[SHT35] Ancora nessuna risposta: sblocco bus I2C");
+      resetI2CController();
+      sht3xBegin();
+    } else if (sht_error) {
+      sht_error = !sht3xBegin();
+      if (sht_error) continue;
+    }
+    validCount = collectSHT35(tempSamples, humSamples, crcErrors);
+    int minNeeded = (level == 0) ? 3 : 1;
+    if (validCount >= minNeeded) break;
   }
 
-  if (validCount < 3) {
-    resetI2CController();
-    if (sht3x.begin() && sht3x.measure()) {
-      float t = sht3x.temperature();
-      float h = sht3x.humidity();
-      bool uninitializedGlitch = (fabsf(t) < 0.001f && fabsf(h) < 0.001f);
-      if (isfinite(t) && isfinite(h) && !uninitializedGlitch &&
-          t >= -40.0f && t <= 65.0f && h >= 0.5f && h <= 100.0f) {
-        temperature = t;
-        humidity = h;
-        shtValidSamples = 1;
-        sht_error = false;
-        return true;
-      }
-    }
+  if (crcErrors > 0) {
+    Serial.printf("[SHT35] %d letture scartate per CRC errato (disturbi sul cavo)\n", crcErrors);
+  }
+
+  if (level >= 3) {
     shtValidSamples = validCount;
     sht_error = true;
     return false;
   }
+  if (level == 1) logRepair("SHT reset");
+  if (level == 2) logRepair("SHT bus I2C");
 
   shtValidSamples = validCount;
-  temperature = computeMedian(tempSamples, validCount);
-  humidity = computeMedian(humSamples, validCount);
+  float t = computeMedian(tempSamples, validCount);
+  float h = computeMedian(humSamples, validCount);
+
+  // Salto impossibile rispetto al ciclo precedente (es. +15 C in 10 minuti): verifica con una
+  // seconda lettura dopo il reset del sensore e si usa quella
+  bool recentLast = isfinite(rtcShtLastT) && (rtcCycleCount - rtcShtLastCycle) <= 2;
+  if (recentLast && (fabsf(t - rtcShtLastT) > 10.0f || fabsf(h - rtcShtLastH) > 45.0f)) {
+    Serial.printf("[SHT35] Salto anomalo (%.1f C / %.1f %% -> %.1f C / %.1f %%): verifica\n",
+                  rtcShtLastT, rtcShtLastH, t, h);
+    sht3xBegin();
+    int recheck = collectSHT35(tempSamples, humSamples, crcErrors);
+    if (recheck >= 3) {
+      float t2 = computeMedian(tempSamples, recheck);
+      float h2 = computeMedian(humSamples, recheck);
+      if (fabsf(t2 - t) > 1.0f || fabsf(h2 - h) > 5.0f) {
+        logRepair("SHT valore anomalo");
+      }
+      t = t2;
+      h = h2;
+      shtValidSamples = recheck;
+    }
+  }
+
+  // Valori identici bit per bit per molti cicli: il sensore restituisce sempre lo stesso frame
+  if (isfinite(rtcShtLastT) && t == rtcShtLastT && h == rtcShtLastH) {
+    if (rtcShtSameCount < 255) rtcShtSameCount++;
+  } else {
+    rtcShtSameCount = 0;
+  }
+  if (rtcShtSameCount >= FROZEN_VALUE_CYCLES) {
+    rtcShtSameCount = 0;
+    sht3xBegin();
+    logRepair("SHT valori bloccati");
+  }
+
+  // Umidita' satura per ore: possibile condensa sul sensore, a fine ciclo si asciuga col riscaldatore
+  if (h >= 99.0f) {
+    if (rtcShtSatCount < 255) rtcShtSatCount++;
+  } else {
+    rtcShtSatCount = 0;
+  }
+  if (rtcShtSatCount >= SHT_HEATER_AFTER_CYCLES) {
+    rtcShtSatCount = 0;
+    shtHeaterPending = true;
+  }
+
+  temperature = t;
+  humidity = h;
+  rtcShtLastT = t;
+  rtcShtLastH = h;
+  rtcShtLastCycle = rtcCycleCount;
   sht_error = false;
   return true;
 }
 
-bool readBMP280Filtered() {
-  bmpValidSamples = 0;
-  if (bmp_error) {
-    bmp_error = !bmp.begin(0x76);
-    if (bmp_error) return false;
+// Riscaldatore anti-condensa: acceso a fine ciclo, cosi' alla lettura successiva il sensore
+// e' gia' tornato a temperatura ambiente
+void runShtHeaterIfPending() {
+  if (!shtHeaterPending || sht_error) return;
+  shtHeaterPending = false;
+  if (awakeBudgetLeftMs() < (uint32_t)(SHT_HEATER_SECONDS + 15) * 1000UL) {
+    Serial.println("[SHT35] Tempo di veglia insufficiente: riscaldatore rimandato");
+    rtcShtSatCount = SHT_HEATER_AFTER_CYCLES;
+    return;
   }
+  setPhase(PH_SENSORS);
+  Serial.printf("[SHT35] Umidita' satura da %d cicli: riscaldatore per %d s\n",
+                SHT_HEATER_AFTER_CYCLES, SHT_HEATER_SECONDS);
+  if (!sht3xSetHeater(true)) return;
+  safeDelay((uint32_t)SHT_HEATER_SECONDS * 1000UL);
 
-  float pressSamples[SENSOR_MEDIAN_SAMPLES];
+  // Spegnimento verificato sul registro di stato: il riscaldatore non deve restare acceso in sleep
+  bool off = false;
+  for (int i = 0; i < 3 && !off; i++) {
+    sht3xSetHeater(false);
+    safeDelay(2);
+    uint16_t st = 0;
+    off = sht3xReadStatus(st) && !(st & 0x2000);
+  }
+  if (!off) sht3xBegin();  // Il soft reset spegne comunque il riscaldatore
+  logRepair("SHT anticondensa");
+}
+
+// ---- BMP280 ----
+// Registro ctrl_meas (0xF4): dopo un calo di tensione il sensore riparte in modalita' sleep e
+// continua a restituire l'ultima conversione, quindi una pressione "valida" ma ferma.
+static bool bmp280InNormalMode() {
+  Wire.beginTransmission(BMP_I2C_ADDR);
+  Wire.write((uint8_t)0xF4);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom(BMP_I2C_ADDR, (uint8_t)1) != 1) return false;
+  return (Wire.read() & 0x03) == 0x03;
+}
+
+// Raccoglie fino a 5 campioni; rawSamples riceve la pressione grezza (per il controllo blocchi)
+static int collectBMP280(float* pressSamples, float* rawSamples) {
   int validCount = 0;
-
   for (int attempt = 0; attempt < SENSOR_MEDIAN_SAMPLES + 2 && validCount < SENSOR_MEDIAN_SAMPLES; attempt++) {
     float rawP = bmp.readPressure() / 100.0f;
     float tempForComp = !sht_error ? temperature : bmp.readTemperature();
@@ -491,38 +873,76 @@ bool readBMP280Filtered() {
       if (denom > 50.0f) {
         float seaLevelP = rawP * powf(1.0f - ((GRAD_TERMICO * (float)ALTITUDINE) / denom), -5.257f);
         if (isfinite(seaLevelP) && seaLevelP >= 870.0f && seaLevelP <= 1085.0f) {
+          rawSamples[validCount] = rawP;
           pressSamples[validCount++] = seaLevelP;
         }
       }
     }
     safeDelay(40);
   }
+  return validCount;
+}
 
-  if (validCount == 0) {
-    // Riprova senza causare reboot del sistema
-    resetI2CController();
-    if (bmp.begin(0x76)) {
-      safeDelay(40);
-      float rawP = bmp.readPressure() / 100.0f;
-      float tempForComp = !sht_error ? temperature : bmp.readTemperature();
-      if (!isfinite(tempForComp) || tempForComp < -45.0f || tempForComp > 70.0f) tempForComp = 15.0f;
-      float denom = tempForComp + 273.15f + (GRAD_TERMICO * (float)ALTITUDINE);
-      if (isfinite(rawP) && rawP > 700.0f && denom > 50.0f) {
-        float seaLevelP = rawP * powf(1.0f - ((GRAD_TERMICO * (float)ALTITUDINE) / denom), -5.257f);
-        if (isfinite(seaLevelP) && seaLevelP >= 870.0f && seaLevelP <= 1085.0f) {
-          pressure = seaLevelP;
-          bmpValidSamples = 1;
-          bmp_error = false;
-          return true;
-        }
-      }
+// Lettura BMP280 con scala di autoriparazione:
+//   livello 0: lettura normale (con ripristino della modalita' normale se il sensore e' in sleep)
+//   livello 1: soft reset del sensore (registro 0xE0) e reinizializzazione
+//   livello 2: sblocco bus I2C + reinizializzazione
+bool readBMP280Filtered() {
+  bmpValidSamples = 0;
+  float pressSamples[SENSOR_MEDIAN_SAMPLES];
+  float rawSamples[SENSOR_MEDIAN_SAMPLES];
+  int validCount = 0;
+  int level = 0;
+
+  for (level = 0; level < 3; level++) {
+    if (level == 1) {
+      Serial.println("[BMP280] Nessuna lettura valida: soft reset del sensore");
+      bmp.reset();
+      safeDelay(10);
+      bmp_error = !bmp.begin(BMP_I2C_ADDR);
+    } else if (level == 2) {
+      Serial.println("[BMP280] Ancora nessuna risposta: sblocco bus I2C");
+      resetI2CController();
+      bmp_error = !bmp.begin(BMP_I2C_ADDR);
+    } else if (bmp_error) {
+      bmp_error = !bmp.begin(BMP_I2C_ADDR);
+    } else if (!bmp280InNormalMode()) {
+      Serial.println("[BMP280] Sensore uscito dalla modalita' normale: reinizializzazione");
+      bmp_error = !bmp.begin(BMP_I2C_ADDR);
+      if (!bmp_error) logRepair("BMP modalita'");
     }
+    if (bmp_error) continue;
+    safeDelay(40);  // Prima conversione completa dopo begin()
+    validCount = collectBMP280(pressSamples, rawSamples);
+    if (validCount > 0) break;
+  }
+
+  if (level >= 3 || validCount == 0) {
     bmp_error = true;
     return false;
   }
+  if (level == 1) logRepair("BMP reset");
+  if (level == 2) logRepair("BMP bus I2C");
 
   bmpValidSamples = validCount;
+  float rawMedian = computeMedian(rawSamples, validCount);
   pressure = computeMedian(pressSamples, validCount);
+
+  // Pressione grezza identica bit per bit per molti cicli: conversioni ferme
+  if (isfinite(rtcBmpLastRaw) && rawMedian == rtcBmpLastRaw) {
+    if (rtcBmpSameCount < 255) rtcBmpSameCount++;
+  } else {
+    rtcBmpSameCount = 0;
+  }
+  rtcBmpLastRaw = rawMedian;
+  if (rtcBmpSameCount >= FROZEN_VALUE_CYCLES) {
+    rtcBmpSameCount = 0;
+    bmp.reset();
+    safeDelay(10);
+    bmp_error = !bmp.begin(BMP_I2C_ADDR);
+    logRepair("BMP valori bloccati");
+  }
+
   bmp_error = false;
   return true;
 }
@@ -575,23 +995,38 @@ void connectToInternet() {
 
   // 2) Fallback automatico a WiFi se Ethernet non disponibile
   if (!eth_connected && isNonEmptyStr(WIFI_SSID)) {
-    Serial.print("[NET] Fallback a WiFi");
     wifiAttempted = true;
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    WiFi.persistent(false);  // Nessuna scrittura in flash a ogni connessione
 
-    startTime = millis();
-    while (!wifi_connected && (millis() - startTime < 12000UL)) {
-      safeDelay(250);
-      Serial.print(".");
+    // Spesso il primo tentativo dopo il deep sleep fallisce (handshake scaduto, AP occupato):
+    // un secondo tentativo pulito risolve la maggior parte dei casi
+    for (int attempt = 1; attempt <= 2 && !wifi_connected; attempt++) {
+      Serial.printf("[NET] Fallback a WiFi (tentativo %d/2)", attempt);
+      WiFi.mode(WIFI_STA);
+      if (rtcLowPowerMode) {
+        // Dopo un brownout si limita il picco di corrente in trasmissione
+        WiFi.setTxPower(WIFI_POWER_8_5dBm);
+      }
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+      startTime = millis();
+      uint32_t timeoutMs = (attempt == 1) ? 10000UL : 8000UL;
+      while (!wifi_connected && (millis() - startTime < timeoutMs)) {
+        safeDelay(250);
+        Serial.print(".");
+      }
+      if (!wifi_connected) {
+        Serial.println("\n[WiFi] Connessione fallita");
+        WiFi.disconnect(true);
+        safeDelay(500);
+      } else if (attempt == 2) {
+        logRepair("WiFi 2o tentativo");
+      }
     }
     if (wifi_connected) {
       Serial.println("\n[WiFi] Connesso");
       Serial.print("[WiFi] IP assegnato: ");
       Serial.println(WiFi.localIP());
-    } else {
-      Serial.println("\n[WiFi] Connessione fallita");
-      WiFi.disconnect(true);
     }
   }
 }
@@ -657,21 +1092,50 @@ time_t italianDateTimeToUtcEpoch(const DateTime& localDt) {
   return (time_t)localDt.unixtime() - (dst ? 7200 : 3600);
 }
 
+// Server NTP: se il primo non risponde (DNS, blocco UDP del provider) si provano gli altri
+static const char* const NTP_SERVERS[] = { "pool.ntp.org", "time.google.com", "time.cloudflare.com", "ntp1.inrim.it" };
+static constexpr int NTP_SERVER_COUNT = sizeof(NTP_SERVERS) / sizeof(NTP_SERVERS[0]);
+
 bool updateRTC() {
   if (!(eth_connected || wifi_connected)) return false;
 
-  if (!timeClient.forceUpdate()) {
+  time_t utcEpoch = 0;
+  int usedServer = -1;
+  for (int i = 0; i < NTP_SERVER_COUNT && usedServer < 0; i++) {
+    timeClient.setPoolServerName(NTP_SERVERS[i]);
+    if (timeClient.forceUpdate()) {
+      utcEpoch = (time_t)timeClient.getEpochTime();
+      if (utcEpoch >= 1735689600L) {  // Controllo validita' (>= 2025-01-01 UTC)
+        usedServer = i;
+      } else {
+        Serial.printf("[NTP] Epoch non valido da %s\n", NTP_SERVERS[i]);
+      }
+    } else {
+      Serial.printf("[NTP] Nessuna risposta da %s\n", NTP_SERVERS[i]);
+    }
+    pollRainFilter();
+  }
+  timeClient.setPoolServerName(NTP_SERVERS[0]);
+
+  if (usedServer < 0) {
     Serial.println("[NTP] Aggiornamento orario fallito");
     return false;
   }
-
-  time_t utcEpoch = (time_t)timeClient.getEpochTime();
-  if (utcEpoch < 1735689600L) {  // Controllo validita' (>= 2025-01-01 UTC)
-    Serial.println("[NTP] Epoch ricevuto non valido");
-    return false;
+  if (usedServer > 0) {
+    logRepair("NTP server di riserva");
   }
 
   DateTime localDt = utcEpochToItalianDateTime(utcEpoch);
+  if (rtc_connected) {
+    DateTime before = rtc.now();
+    if (isDateTimeValid(before)) {
+      long driftSec = (long)before.unixtime() - (long)localDt.unixtime();
+      if (labs(driftSec) >= 60) {
+        Serial.printf("[RTC] Orario corretto di %ld s\n", driftSec);
+        logRepair("RTC corretto");
+      }
+    }
+  }
   Serial.printf("[NTP] Sincronizzato (ora locale): %04d-%02d-%02d %02d:%02d:%02d\n",
                 localDt.year(), localDt.month(), localDt.day(),
                 localDt.hour(), localDt.minute(), localDt.second());
@@ -732,9 +1196,16 @@ void checkForOTA() {
     return;
   }
 
+  if (!serviceAllowed(SVC_BLYNK)) {
+    blynk_error = true;
+    return;
+  }
+
   Serial.println("[OTA] Controllo aggiornamenti firmware...");
+  setPhase(PH_BLYNK);
   Blynk.config(BLYNK_AUTH_TOKEN);
   blynk_error = !Blynk.connect(3000);
+  serviceResult(SVC_BLYNK, !blynk_error);
   if (blynk_error) {
     Serial.println("[OTA] Impossibile connettersi a Blynk per OTA");
     return;
@@ -758,6 +1229,10 @@ void sendDataViaHTTP(float sessionRainMm, float dailyRainMm) {
   if (!isNonEmptyStr(serverUrl)) {
     return;
   }
+  if (!serviceAllowed(SVC_PWS)) {
+    return;
+  }
+  setPhase(PH_PWS);
   pwsAttempted = true;
   pwsOk = false;
 
@@ -793,6 +1268,7 @@ void sendDataViaHTTP(float sessionRainMm, float dailyRainMm) {
 
       if (httpCode == HTTP_CODE_OK) {
         pwsOk = true;
+        serviceResult(SVC_PWS, true);
         Serial.println("[HTTP] Dati inviati correttamente");
         return;
       }
@@ -801,8 +1277,10 @@ void sendDataViaHTTP(float sessionRainMm, float dailyRainMm) {
     } else {
       Serial.printf("[HTTP] Tentativo %d/3: URL non valido o client non inizializzato\n", retry + 1);
     }
+    if (awakeBudgetLeftMs() < 30000UL) break;  // Lascia tempo a MQTT, che porta il report
     safeDelay(800);
   }
+  serviceResult(SVC_PWS, false);
 }
 
 bool connectToMQTT() {
@@ -817,21 +1295,29 @@ bool connectToMQTT() {
   if (mqttClient.connected()) return true;
 
   String clientId = "ESP32-WStation-" + String((uint32_t)(ESP.getEfuseMac() & 0xFFFFFFULL), HEX);
-  Serial.print("[MQTT] Connessione al broker...");
+  setPhase(PH_MQTT);
 
-  bool connected = false;
-  if (isNonEmptyStr(mqtt_username)) {
-    connected = mqttClient.connect(clientId.c_str(), mqtt_username, mqtt_password);
-  } else {
-    connected = mqttClient.connect(clientId.c_str());
+  // Fino a 3 tentativi con attese crescenti (broker in riavvio, DHCP appena assegnato, ARP)
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    Serial.printf("[MQTT] Connessione al broker (tentativo %d/3)...", attempt);
+    bool connected = false;
+    if (isNonEmptyStr(mqtt_username)) {
+      connected = mqttClient.connect(clientId.c_str(), mqtt_username, mqtt_password);
+    } else {
+      connected = mqttClient.connect(clientId.c_str());
+    }
+
+    if (connected) {
+      Serial.println(" Connesso!");
+      if (attempt > 1) logRepair("MQTT riconnesso");
+      return true;
+    }
+    Serial.printf(" Fallita, rc=%d\n", mqttClient.state());
+    if (attempt < 3) {
+      if (awakeBudgetLeftMs() < 15000UL) break;
+      safeDelay(1000UL * attempt);
+    }
   }
-
-  if (connected) {
-    Serial.println(" Connesso!");
-    return true;
-  }
-
-  Serial.printf(" Fallita, rc=%d\n", mqttClient.state());
   return false;
 }
 
@@ -892,8 +1378,10 @@ bool publishStatusReport() {
   if (!isNonEmptyStr(mqtt_topic_error)) return true;
 
   // ---- Determinazione stato di ogni sottosistema ----
-  const char* shtSt = sht_error ? ST_ERROR : ST_OK;
-  const char* bmpSt = bmp_error ? ST_ERROR : ST_OK;
+  // Un sensore che non risponde e' "Avviso" finche' la stazione sta ancora provando a ripararlo,
+  // "Errore" solo se il guasto persiste per SENSOR_ERROR_AFTER_CYCLES cicli consecutivi
+  const char* shtSt = !sht_error ? ST_OK : (rtcShtFailCycles >= SENSOR_ERROR_AFTER_CYCLES ? ST_ERROR : ST_WARNING);
+  const char* bmpSt = !bmp_error ? ST_OK : (rtcBmpFailCycles >= SENSOR_ERROR_AFTER_CYCLES ? ST_ERROR : ST_WARNING);
 
   bool rtcTimeOk = false;
   float rtcTempC = NAN;
@@ -914,15 +1402,21 @@ bool publishStatusReport() {
 
   int todayKey = isDateTimeValid(now) ? getDayKey(now) : 0;
   const char* ntpSt = ST_OK;
-  if (ntpResult == NTP_SYNC_FAILED) {
+  if (ntpResult == NTP_NOT_ATTEMPTED && svcPausedNow[SVC_NTP]) {
+    ntpSt = ST_WARNING;
+  } else if (ntpResult == NTP_SYNC_FAILED) {
     // Un NTP irraggiungibile e' grave solo se manca anche un orario RTC affidabile
     ntpSt = (rtc_connected && rtcTimeOk) ? ST_WARNING : ST_ERROR;
   } else if (ntpResult == NTP_NOT_ATTEMPTED && todayKey != 0 && LastNtpSyncDayKey != todayKey) {
     ntpSt = ST_WARNING;
   }
 
-  const char* blynkSt = !isNonEmptyStr(BLYNK_AUTH_TOKEN) ? ST_OFF : (blynk_error ? ST_ERROR : ST_OK);
+  // Un servizio sospeso dall'autoriparazione e' un avviso: la stazione lo riprovera' da sola
+  const char* blynkSt = !isNonEmptyStr(BLYNK_AUTH_TOKEN) ? ST_OFF
+                        : svcPausedNow[SVC_BLYNK]        ? ST_WARNING
+                        : (blynk_error ? ST_ERROR : ST_OK);
   const char* pwsSt = !isNonEmptyStr(serverUrl) ? ST_OFF
+                      : svcPausedNow[SVC_PWS]   ? ST_WARNING
                       : !pwsAttempted           ? ST_STANDBY
                       : (pwsOk ? ST_OK : ST_ERROR);
 
@@ -975,7 +1469,7 @@ bool publishStatusReport() {
 #if ARDUINOJSON_VERSION_MAJOR >= 7
   JsonDocument doc;
 #else
-  DynamicJsonDocument doc(1536);
+  DynamicJsonDocument doc(2048);
 #endif
   doc["status"] = overallSt;
   doc["errors"] = errCount;
@@ -1024,6 +1518,21 @@ bool publishStatusReport() {
   doc["awakems"] = (uint32_t)millis();
   doc["freeheap"] = (uint32_t)ESP.getFreeHeap();
   doc["interval"] = getSafeDeltaMinutes();
+
+  // Autoriparazione
+  char pausedList[24] = "";
+  for (int i = 0; i < SVC_COUNT; i++) {
+    if (rtcSvcPause[i] == 0 && !svcPausedNow[i]) continue;
+    if (pausedList[0] != '\0') strncat(pausedList, ",", sizeof(pausedList) - strlen(pausedList) - 1);
+    strncat(pausedList, SERVICE_NAMES[i], sizeof(pausedList) - strlen(pausedList) - 1);
+  }
+  doc["repairs"] = rtcRepairCount;
+  doc["repairnow"] = repairNow;
+  doc["lastrepair"] = rtcLastRepair;
+  doc["paused"] = pausedList;
+  doc["shtfails"] = rtcShtFailCycles;
+  doc["bmpfails"] = rtcBmpFailCycles;
+  doc["lowpower"] = rtcLowPowerMode;
   if (timeValid) {
     doc["time"] = timeBuf;
     doc["ts"] = (uint32_t)italianDateTimeToUtcEpoch(now);
@@ -1084,7 +1593,17 @@ bool publishAllViaMQTT(float sessionRainMm, float dailyRainMm) {
 
     char dataPayload[256];
     size_t dataLen = serializeJson(dataDoc, dataPayload, sizeof(dataPayload));
-    if (dataLen > 0 && mqttClient.publish(mqtt_topic_data, dataPayload, true)) {
+    mqttDataOk = (dataLen > 0) && mqttClient.publish(mqtt_topic_data, dataPayload, true);
+    if (!mqttDataOk && dataLen > 0) {
+      // Connessione caduta tra connect e publish: una riconnessione e un secondo invio
+      Serial.println("[MQTT] Pubblicazione dati fallita: riconnessione");
+      mqttClient.disconnect();
+      if (connectToMQTT()) {
+        mqttDataOk = mqttClient.publish(mqtt_topic_data, dataPayload, true);
+        if (mqttDataOk) logRepair("MQTT dati reinviati");
+      }
+    }
+    if (mqttDataOk) {
       Serial.printf("[MQTT] Dati pubblicati (%u bytes)\n", (unsigned int)dataLen);
     } else {
       Serial.println("[MQTT] Errore pubblicazione dati");
@@ -1107,7 +1626,7 @@ bool publishAllViaMQTT(float sessionRainMm, float dailyRainMm) {
 /*==============================================================================
   GESTIONE RISPARMIO ENERGETICO (DEEP SLEEP SICURO)
 ==============================================================================*/
-void enterDeepSleep(bool justCompletedFullRead) {
+void enterDeepSleep(bool justCompletedFullRead, int quickRetrySeconds) {
   // Completa eventuale validazione di un impulso attivo in corso
   if (isrPulseCandidate) {
     safeDelay(12);
@@ -1135,7 +1654,32 @@ void enterDeepSleep(bool justCompletedFullRead) {
     if (secondsToNextRead < 5) secondsToNextRead = 5;
   }
 
+  // Tentativo rapido: un guasto appena comparso viene riverificato dopo 2 minuti invece di 10
+  if (quickRetrySeconds > 0 && (quickRetrySeconds + 60) < secondsToNextRead) {
+    secondsToNextRead = quickRetrySeconds;
+    rtcQuickRetryDueMs = nowMonoMs + ((uint64_t)quickRetrySeconds * 1000ULL);
+    rtcLastWasQuickRetry = true;
+    logRepair("Riprova rapida");
+  } else if (justCompletedFullRead) {
+    rtcQuickRetryDueMs = 0;
+    rtcLastWasQuickRetry = false;
+  } else if (rtcQuickRetryDueMs > nowMonoMs) {
+    // Risveglio da pioggia prima del tentativo rapido: lo si mantiene
+    int retryLeft = (int)((rtcQuickRetryDueMs - nowMonoMs) / 1000ULL);
+    if (retryLeft < 5) retryLeft = 5;
+    if (retryLeft < secondsToNextRead) secondsToNextRead = retryLeft;
+  }
+
   nextScheduledReadMs = getRtcMonotonicMs() + ((uint64_t)secondsToNextRead * 1000ULL);
+
+  // Riferimento per il controllo dei salti d'orario del DS3231 al prossimo risveglio
+  if (rtc_connected && isDateTimeValid(now)) {
+    rtcPrevUtcEpoch = (uint32_t)italianDateTimeToUtcEpoch(now);
+    rtcPrevMonoMs = getRtcMonotonicMs();
+  }
+  if (justCompletedFullRead) {
+    rtcAbnormalStreak = 0;  // Ciclo completato regolarmente
+  }
 
   // Attende che il contatto reed torni stabilmente LOW per almeno 30 ms prima di armare EXT0
   detachInterrupt(digitalPinToInterrupt(RAINGAUGE_PIN));
@@ -1185,6 +1729,7 @@ void enterDeepSleep(bool justCompletedFullRead) {
   esp_sleep_enable_timer_wakeup((uint64_t)secondsToNextRead * US_TO_S_FACTOR);
 
   // Disarma il watchdog attivo subito prima di entrare in deep sleep
+  setPhase(PH_SLEEP);
   safetyWatchdog.detach();
   esp_deep_sleep_start();
 }
@@ -1239,34 +1784,95 @@ void setup() {
   // 3) Ripristina stato pioggia da NVS dopo power-on, brownout, watchdog o OTA
   bool coldStart = (cause == ESP_SLEEP_WAKEUP_UNDEFINED || rtcMagic != RTC_STATE_MAGIC);
   if (coldStart) {
-    if (rtcMagic != RTC_STATE_MAGIC) {
+    bool rtcRamValid = (rtcMagic == RTC_STATE_MAGIC);
+    uint8_t hungPhase = rtcPhase;
+    bool safetyTimeout = rtcSafetyResetPending;
+    if (!rtcRamValid) {
       // RAM RTC non inizializzata (distacco alimentazione): azzera i contatori diagnostici
       rtcCycleCount = 0;
       rtcMissedReports = 0;
       rtcSafetyResets = 0;
       rtcSafetyResetPending = false;
+      safetyTimeout = false;
+      rtcAbnormalStreak = 0;
+      rtcLowPowerMode = false;
+      for (int i = 0; i < SVC_COUNT; i++) { rtcSvcFails[i] = 0; rtcSvcPause[i] = 0; }
+      rtcShtFailCycles = 0;
+      rtcBmpFailCycles = 0;
+      rtcShtLastT = NAN;
+      rtcShtLastH = NAN;
+      rtcShtLastCycle = 0;
+      rtcShtSameCount = 0;
+      rtcShtSatCount = 0;
+      rtcBmpLastRaw = NAN;
+      rtcBmpSameCount = 0;
+      rtcLastWasQuickRetry = false;
+      rtcQuickRetryDueMs = 0;
+      rtcRepairCount = 0;
+      rtcLastRepair[0] = '\0';
     }
     rtcMagic = RTC_STATE_MAGIC;
     rtcArmedExt0Level = 1;
     rtcRejectedSpikes = 0;
+    rtcPrevUtcEpoch = 0;  // Dopo un reset il timer interno non e' un riferimento affidabile
     // Un riavvio forzato dal supervisore anti-blocco appare come reset software: lo si distingue
-    rtcLastResetReason = rtcSafetyResetPending ? RESET_REASON_SAFETY_TIMEOUT : (uint8_t)esp_reset_reason();
+    uint8_t reason = (uint8_t)esp_reset_reason();
+    rtcLastResetReason = safetyTimeout ? RESET_REASON_SAFETY_TIMEOUT : reason;
     rtcSafetyResetPending = false;
     loadRainStateFromNVS();
-  }
 
-  Wire.begin();
-  Wire.setTimeOut(50);
+    // Autoriparazione dopo un riavvio anomalo: si sospende l'operazione che ha bloccato la stazione
+    bool crashed = (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
+                    reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT);
+    if (rtcRamValid && (safetyTimeout || crashed)) {
+      handleAbnormalReset(hungPhase, safetyTimeout);
+    } else {
+      rtcAbnormalStreak = 0;
+    }
+    // Brownout: alimentazione PoE al limite, si riducono i picchi di corrente del WiFi
+    if (reason == ESP_RST_BROWNOUT && !rtcLowPowerMode) {
+      rtcLowPowerMode = true;
+      logRepair("WiFi potenza ridotta");
+    }
+  }
+  setPhase(PH_BOOT);
+
+  // Bus I2C: se una linea e' bloccata bassa (sensore rimasto a meta' trasmissione) la si sblocca
+  pinMode(SDA, INPUT_PULLUP);
+  pinMode(SCL, INPUT_PULLUP);
+  delayMicroseconds(20);
+  if (digitalRead(SDA) == LOW || digitalRead(SCL) == LOW) {
+    if (recoverI2CBus()) logRepair("I2C sbloccato");
+  } else {
+    Wire.begin();
+    Wire.setTimeOut(50);
+  }
 
   rtc_connected = rtc.begin();
   if (!rtc_connected) {
     resetI2CController();
     rtc_connected = rtc.begin();
+    if (rtc_connected) logRepair("RTC bus I2C");
   }
   if (rtc_connected) {
     DateTime dt = rtc.now();
     if (isDateTimeValid(dt)) {
       now = dt;
+    }
+  }
+
+  // Salto d'orario del DS3231 (glitch I2C, oscillatore fermo): confronto con il timer interno
+  // dell'ESP32, che continua a contare durante il deep sleep (tolleranza ampia: oscillatore RC)
+  if (cause != ESP_SLEEP_WAKEUP_UNDEFINED && rtc_connected && isDateTimeValid(now) && rtcPrevUtcEpoch > 0) {
+    uint64_t monoMs = getRtcMonotonicMs();
+    if (monoMs > rtcPrevMonoMs) {
+      long dRtc = (long)italianDateTimeToUtcEpoch(now) - (long)rtcPrevUtcEpoch;
+      long dMono = (long)((monoMs - rtcPrevMonoMs) / 1000ULL);
+      long tolerance = 120L + (dMono / 10L);
+      if (labs(dRtc - dMono) > tolerance) {
+        Serial.printf("[RTC] Salto d'orario sospetto: RTC %+ld s, timer interno %+ld s\n", dRtc, dMono);
+        forceNtpSync = true;
+      }
     }
   }
 
@@ -1320,7 +1926,10 @@ void setup() {
   WiFi.onEvent(onEvent);
 #endif
 
+  tickServicePauses();
+
   if (!OFFLINE_MOD) {
+    setPhase(PH_NET);
     connectToInternet();
     checkForOTA();
   } else {
@@ -1331,25 +1940,27 @@ void setup() {
 
   // Sincronizzazione orario NTP -> RTC (al primo avvio, batteria scarica o 1 volta al giorno)
   if (!OFFLINE_MOD && (eth_connected || wifi_connected)) {
-    bool needNtpSync = !rtc_connected ||
-                       rtc.lostPower() ||
-                       !isDateTimeValid(now) ||
-                       (getDayKey(now) != LastNtpSyncDayKey);
-    if (needNtpSync) {
+    bool timeCritical = !rtc_connected || rtc.lostPower() || !isDateTimeValid(now) || forceNtpSync;
+    bool needNtpSync = timeCritical || (getDayKey(now) != LastNtpSyncDayKey);
+    // La sincronizzazione giornaliera puo' essere sospesa, quella necessaria per un orario valido no
+    if (needNtpSync && (timeCritical || serviceAllowed(SVC_NTP))) {
+      setPhase(PH_NTP);
       ntpResult = updateRTC() ? NTP_SYNC_OK : NTP_SYNC_FAILED;
+      if (forceNtpSync && ntpResult == NTP_SYNC_OK) logRepair("RTC risincronizzato");
     }
   } else if (!rtc_connected && !OFFLINE_MOD) {
     Serial.println("[RTC] Assente e nessuna rete disponibile: riprovo al prossimo ciclo");
   }
 
-  sht_error = !sht3x.begin();
+  setPhase(PH_SENSORS);
+  sht_error = !sht3xBegin();
   if (sht_error) {
     Serial.println("[SHT35] Sensore non rilevato!");
   } else {
     Serial.println("[SHT35] Sensore configurato");
   }
 
-  bmp_error = !bmp.begin(0x76);
+  bmp_error = !bmp.begin(BMP_I2C_ADDR);
   if (bmp_error) {
     Serial.println("[BMP280] Sensore non rilevato!");
   } else {
@@ -1363,6 +1974,7 @@ void setup() {
   LOOP PRINCIPALE
 ==============================================================================*/
 void loop() {
+  int quickRetrySeconds = 0;
   pollRainFilter();
   updateLocalTime();
 
@@ -1379,6 +1991,7 @@ void loop() {
     Serial.println("Firmware: " + String(BLYNK_FIRMWARE_VERSION));
 
     checkAndApplyDayRollover(now);
+    setPhase(PH_SENSORS);
 
     if (readSHT35Filtered()) {
       Serial.printf("Temperatura: %.1f C\n", temperature);
@@ -1391,6 +2004,20 @@ void loop() {
       Serial.printf("Pressione QNH: %.1f hPa\n", pressure);
     } else {
       Serial.println("[BMP280] Errore lettura pressione (dato scartato)");
+    }
+
+    // Conteggio cicli consecutivi in errore (decide tra "Avviso" ed "Errore" nel report)
+    if (sht_error) {
+      if (rtcShtFailCycles < 65535) rtcShtFailCycles++;
+    } else {
+      if (rtcShtFailCycles > 0) logRepair("SHT di nuovo attivo");
+      rtcShtFailCycles = 0;
+    }
+    if (bmp_error) {
+      if (rtcBmpFailCycles < 65535) rtcBmpFailCycles++;
+    } else {
+      if (rtcBmpFailCycles > 0) logRepair("BMP di nuovo attivo");
+      rtcBmpFailCycles = 0;
     }
 
     pollRainFilter();
@@ -1408,6 +2035,7 @@ void loop() {
 
     if ((eth_connected || wifi_connected) && !OFFLINE_MOD) {
       if (!blynk_error && Blynk.connected()) {
+        setPhase(PH_BLYNK);
         if (!sht_error) {
           Blynk.virtualWrite(V0, temperature);
           Blynk.virtualWrite(V1, humidity);
@@ -1435,13 +2063,34 @@ void loop() {
       rtcMissedReports++;
     }
 
+    // Pioggia di sessione non consegnata: la si rimette nel contatore per il prossimo invio
+    if (!mqttDataOk && !OFFLINE_MOD && sessionRainMm > 0.0f && isNonEmptyStr(mqtt_topic_data)) {
+      WaterMm += sessionRainMm;
+      saveRainStateToNVS();
+      logRepair("Pioggia conservata");
+    }
+
     if (isDateTimeValid(now)) {
       RdLastMinutes = now.minute();
+    }
+
+    // Guasto appena comparso (non persistente): nuovo tentativo anticipato, al massimo uno di fila
+    bool newFault = (sht_error && rtcShtFailCycles == 1) ||
+                    (bmp_error && rtcBmpFailCycles == 1) ||
+                    (!OFFLINE_MOD && rtcMissedReports == 1);
+    if (newFault && !rtcLastWasQuickRetry && !OFFLINE_MOD) {
+      quickRetrySeconds = QUICK_RETRY_SECONDS;
+    }
+
+    if (quickRetrySeconds == 0) {
+      runShtHeaterIfPending();
+    } else if (shtHeaterPending) {
+      rtcShtSatCount = SHT_HEATER_AFTER_CYCLES;  // Rimandato al ciclo successivo
     }
     Serial.println("===============================");
   }
 
-  enterDeepSleep(true);
+  enterDeepSleep(true, quickRetrySeconds);
 }
 
 /*==============================================================================

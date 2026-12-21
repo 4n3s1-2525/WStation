@@ -58,4 +58,16 @@ const long double equivalentH = ((mlXReversal / 1000.0L) / rainGaugeArea) * 100.
 #define MAX_AWAKE_SECONDS 90UL              // Riavvio di emergenza se rete/socket si bloccano oltre 90s
 #define MAX_OTA_SECONDS 240UL               // Timeout esteso durante download firmware OTA (4 min)
 
+// =============================================================================
+// Autoriparazione (opzionale: se assenti valgono questi default)
+// =============================================================================
+#define SENSOR_ERROR_AFTER_CYCLES 2         // Cicli consecutivi in errore prima di segnalare "Errore" (prima e' "Avviso")
+#define QUICK_RETRY_SECONDS 120             // Nuovo tentativo anticipato (s) quando un guasto compare per la prima volta
+#define FROZEN_VALUE_CYCLES 6               // Letture identiche consecutive dopo cui un sensore e' considerato bloccato
+#define SHT_HEATER_AFTER_CYCLES 6           // Cicli consecutivi a UR >= 99% prima del riscaldatore anti-condensa
+#define SHT_HEATER_SECONDS 10               // Durata del riscaldatore anti-condensa SHT35 (s)
+#define SERVICE_FAILS_BEFORE_PAUSE 3        // Fallimenti consecutivi di Blynk/PWSWeather prima di sospenderli
+#define SERVICE_PAUSE_CYCLES 3              // Cicli di sospensione dopo fallimenti ripetuti
+#define SERVICE_HANG_PAUSE_CYCLES 6         // Cicli di sospensione di un servizio che ha bloccato la stazione
+
 #endif // CONFIG_H
