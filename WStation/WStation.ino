@@ -1,9 +1,13 @@
 /*
   Stazione Meteo ESP32 con Ethernet/WiFi (Olimex ESP32-PoE-ISO)
   Autore originale: Anesi Christian
-  Versione 0.6.0 (Safe Edition + Autoriparazione) - Stabilita' garantita, zero codice custom boot/IRAM,
+  Versione 0.6.1 (Safe Edition + Autoriparazione) - Stabilita' garantita, zero codice custom boot/IRAM,
                                   persistenza NVS anti-usura, filtro pluviometro,
                                   report diagnostico esteso e recupero automatico dei guasti
+
+  Novita' v0.6.1:
+  - PWSWeather: la risposta del server viene letta, scritta sul seriale e riportata nel campo
+    pwserror (es. "invalid station ID or password"); un rifiuto non viene piu' ritentato.
 
   Novita' v0.6.0 - Autoriparazione: prima di segnalare un errore la stazione prova da sola a
   risolverlo, con interventi via via piu' incisivi, e scrive nel report cosa ha fatto.
@@ -54,7 +58,7 @@
 
 #include "config.h"         // File di configurazione credenziali e costanti
 #define BLYNK_PRINT Serial  // Abilita debug Blynk su Serial
-#define BLYNK_FIRMWARE_VERSION "0.6.0"
+#define BLYNK_FIRMWARE_VERSION "0.6.1"
 
 // Fallback di retrocompatibilita' se si mantiene il vecchio config.h della v0.3.0
 #ifndef RAIN_DEBOUNCE_MS
@@ -176,6 +180,7 @@ static bool wifiAttempted = false;     // true se il fallback WiFi e' stato tent
 static bool pwsAttempted = false;      // true se l'invio a PWSWeather e' stato tentato
 static bool pwsOk = false;             // esito ultimo invio PWSWeather
 static int pwsLastHttpCode = 0;        // ultimo codice HTTP (o errore HTTPClient negativo)
+static char pwsError[64] = "";          // motivo dell'ultimo invio PWSWeather fallito
 static int shtValidSamples = 0;        // campioni validi usati per la mediana SHT35
 static int bmpValidSamples = 0;        // campioni validi usati per la mediana BMP280
 static bool mqttDataOk = false;        // dati meteo consegnati al broker in questo ciclo
@@ -1221,6 +1226,23 @@ void checkForOTA() {
   Serial.println("[OTA] Check OTA completato");
 }
 
+// Oltre al codice HTTP conta il campo "success" della risposta JSON di PWSWeather
+bool pwsResponseRejected(String body) {
+  body.replace(" ", "");
+  body.toLowerCase();
+  return body.indexOf("\"success\":false") >= 0;
+}
+
+// Estrae il messaggio da {"error":{"code":"...","message":"..."},"success":false}; altrimenti il testo intero
+String pwsErrorMessage(const String& body) {
+  static const char KEY[] = "\"message\":\"";
+  int start = body.indexOf(KEY);
+  if (start < 0) return body;
+  start += sizeof(KEY) - 1;
+  int end = body.indexOf('"', start);
+  return (end < 0) ? body.substring(start) : body.substring(start, end);
+}
+
 void sendDataViaHTTP(float sessionRainMm, float dailyRainMm) {
   if (!(eth_connected || wifi_connected)) {
     Serial.println("[HTTP] Nessuna connessione disponibile");
@@ -1263,19 +1285,28 @@ void sendDataViaHTTP(float sessionRainMm, float dailyRainMm) {
   for (int retry = 0; retry < 3; retry++) {
     if (http.begin(url)) {
       int httpCode = http.GET();
+      String body = (httpCode > 0) ? http.getString() : String();
       http.end();
+      body.trim();
       pwsLastHttpCode = httpCode;
 
-      if (httpCode == HTTP_CODE_OK) {
+      if (httpCode == HTTP_CODE_OK && !pwsResponseRejected(body)) {
+        pwsError[0] = '\0';
         pwsOk = true;
         serviceResult(SVC_PWS, true);
         Serial.println("[HTTP] Dati inviati correttamente");
         return;
       }
-      Serial.printf("[HTTP] Tentativo %d/3 fallito: %s\n",
-                    retry + 1, http.errorToString(httpCode).c_str());
+      // errorToString() descrive solo i codici negativi: per gli altri vale la risposta del server
+      String reason = (httpCode > 0) ? pwsErrorMessage(body) : http.errorToString(httpCode);
+      snprintf(pwsError, sizeof(pwsError), "%s", reason.c_str());
+      Serial.printf("[HTTP] Tentativo %d/3 fallito, codice %d: %.200s\n",
+                    retry + 1, httpCode, reason.c_str());
+      // Rifiuto del server (ID, token o parametri): ripetere la stessa richiesta non serve
+      if (httpCode == HTTP_CODE_OK || (httpCode >= 400 && httpCode < 500)) break;
     } else {
       Serial.printf("[HTTP] Tentativo %d/3: URL non valido o client non inizializzato\n", retry + 1);
+      snprintf(pwsError, sizeof(pwsError), "URL non valido");
     }
     if (awakeBudgetLeftMs() < 30000UL) break;  // Lascia tempo a MQTT, che porta il report
     safeDelay(800);
@@ -1507,6 +1538,7 @@ bool publishStatusReport() {
   if (wifi_connected) doc["wifirssi"] = WiFi.RSSI();
   doc["ntpsync"] = ntpDayBuf;
   doc["pwscode"] = pwsLastHttpCode;
+  doc["pwserror"] = pwsError;
   doc["missedreports"] = rtcMissedReports;
 
   // Dettagli sistema

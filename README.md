@@ -1,6 +1,6 @@
 # Weather Station ESP32 OLIMEX POE ISO IND 🌦️
 
-[![Firmware](https://img.shields.io/badge/Firmware-v0.6.0%20Safe%20Edition-blue.svg)](https://github.com/4n3s1-2525/WStation/releases)
+[![Firmware](https://img.shields.io/badge/Firmware-v0.6.1%20Safe%20Edition-blue.svg)](https://github.com/4n3s1-2525/WStation/releases)
 [![Hardware](https://img.shields.io/badge/Board-OLIMEX%20ESP32--PoE--ISO-green.svg)](https://www.olimex.com/Products/IoT/ESP32/ESP32-POE-ISO/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
@@ -164,9 +164,10 @@ Le sei chiavi storiche (`shtstatus`, `bmpstatus`, `rtcstatus`, `ethstatus`, `wif
   "ip": "192.168.1.50",
   "ethspeed": 100,
   "ntpsync": "2026-12-08",
-  "pwscode": 500,
+  "pwscode": 401,
+  "pwserror": "invalid station ID or password",
   "missedreports": 0,
-  "fw": "0.6.0",
+  "fw": "0.6.1",
   "resetreason": "Accensione",
   "wakecause": "Timer",
   "safetyresets": 0,
@@ -201,6 +202,7 @@ Le sei chiavi storiche (`shtstatus`, `bmpstatus`, `rtcstatus`, `ethstatus`, `wif
 | `ntpstatus`, `ntpsync` | Esito sincronizzazione NTP→RTC e data dell'ultima sincronizzazione riuscita |
 | `blynkstatus` | Connessione Blynk (necessaria anche per OTA Blynk.Air); `Avviso` se sospeso dall'autoriparazione |
 | `pwsstatus`, `pwscode` | Invio a PWSWeather e ultimo codice HTTP (negativo = errore di connessione); `Avviso` se sospeso dall'autoriparazione |
+| `pwserror` | Dalla v0.6.1: motivo dell'ultimo invio a PWSWeather fallito, come risposto dal server (vuoto se riuscito) |
 | `rainstatus`, `rainspikes` | `Avviso` se il contatto reed risulta bloccato chiuso; impulsi spuri filtrati dall'avvio |
 | `reportstatus`, `missedreports` | Cicli consecutivi precedenti in cui il report non è stato consegnato (rete/broker assenti) |
 | `resetreason` | Causa dell'ultimo riavvio: `Accensione`, `Software` (es. OTA), `Timeout` (supervisore anti-blocco), `Watchdog`, `Crash`, `Brownout`, ... |
