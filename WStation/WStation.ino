@@ -7,7 +7,7 @@
 
   Novita' v0.6.1:
   - PWSWeather: la risposta del server viene letta, scritta sul seriale e riportata nel campo
-    pwserror; un rifiuto con HTTP 200 non e' piu' considerato un invio riuscito.
+    pwserror (es. "invalid station ID or password"); un rifiuto non viene piu' ritentato.
 
   Novita' v0.6.0 - Autoriparazione: prima di segnalare un errore la stazione prova da sola a
   risolverlo, con interventi via via piu' incisivi, e scrive nel report cosa ha fatto.
@@ -1226,11 +1226,21 @@ void checkForOTA() {
   Serial.println("[OTA] Check OTA completato");
 }
 
-// PWSWeather puo' rifiutare i dati (ID o token errati) anche con HTTP 200: conta il corpo della risposta
+// Oltre al codice HTTP conta il campo "success" della risposta JSON di PWSWeather
 bool pwsResponseRejected(String body) {
   body.replace(" ", "");
   body.toLowerCase();
   return body.indexOf("\"success\":false") >= 0;
+}
+
+// Estrae il messaggio da {"error":{"code":"...","message":"..."},"success":false}; altrimenti il testo intero
+String pwsErrorMessage(const String& body) {
+  static const char KEY[] = "\"message\":\"";
+  int start = body.indexOf(KEY);
+  if (start < 0) return body;
+  start += sizeof(KEY) - 1;
+  int end = body.indexOf('"', start);
+  return (end < 0) ? body.substring(start) : body.substring(start, end);
 }
 
 void sendDataViaHTTP(float sessionRainMm, float dailyRainMm) {
@@ -1288,7 +1298,7 @@ void sendDataViaHTTP(float sessionRainMm, float dailyRainMm) {
         return;
       }
       // errorToString() descrive solo i codici negativi: per gli altri vale la risposta del server
-      String reason = (httpCode > 0) ? body : http.errorToString(httpCode);
+      String reason = (httpCode > 0) ? pwsErrorMessage(body) : http.errorToString(httpCode);
       snprintf(pwsError, sizeof(pwsError), "%s", reason.c_str());
       Serial.printf("[HTTP] Tentativo %d/3 fallito, codice %d: %.200s\n",
                     retry + 1, httpCode, reason.c_str());
