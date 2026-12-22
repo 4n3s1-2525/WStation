@@ -297,6 +297,15 @@ mqtt:
       unique_id: mqtt_wstation_pwscode
       device: *wstation_device
 
+    - name: "WStation Errore PWS"
+      state_topic: "wstation/error"
+      value_template: "{{ value_json.pwserror | default('N/D') }}"
+      expire_after: 3600
+      icon: mdi:upload-off
+      entity_category: diagnostic
+      unique_id: mqtt_wstation_pwserror
+      device: *wstation_device
+
     # ---------------------------------------------------------------------------
     # Informazioni testuali
     # ---------------------------------------------------------------------------
